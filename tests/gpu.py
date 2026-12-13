@@ -20,9 +20,17 @@ if ref_khz is not None:
     assert ref_khz > 0 and math.isclose(device["sm_reference_mhz"], ref_khz / 1000)
 else:
     assert device["sm_reference_mhz"] is None
-for name in ("fmla16", "fmla32"):
-    code = device["fuse_values"][name]
-    assert code is None or (isinstance(code, int) and 0 <= code <= 7)
+fuses = device["fuse_values"]
+for name in ("fmla16", "fmla32", "dp", "ffma", "imla0", "imla1", "imla2", "imla3",
+             "imla4", "fp16", "fp32", "dfma", "dmla", "ctrl0", "ctrl1"):
+    code = fuses[name]
+    assert code is None or (type(code) is int and 0 <= code <= 7), (name, code)
+throttle = device["throttle_ctrl"]
+if throttle is not None:
+    assert throttle["mask"] is not None or throttle["credit"] is not None
+    for name in ("mask", "credit"):
+        value = throttle[name]
+        assert value is None or (type(value) is int and 0 <= value <= 0xffffffff), (name, value)
 if device["memory_theoretical_GB_s"]:
     assert math.isclose(device["memory_clock_mhz"] * 0.002, device["memory_data_rate_gbps"])
     assert math.isclose(device["memory_bus_width_bits"] / 8 * device["memory_data_rate_gbps"],
@@ -130,8 +138,19 @@ for key, row in compute.items():
         if row["rate_source"] == "measured ratio":
             assert comparison["status"] == "inferred" and rate == comparison["inferred_sm_rate"]
         else:
-            assert row["unit"] == "tensor"
+            assert row["unit"] == "tensor" or row["kernel"] == "F32"
             assert math.isclose(rate, row["peak_ops_per_sm_cycle"] / row["sm_max_ops_per_sm_cycle"])
+            source = row["rate_source"]
+            if source.startswith("RM "):
+                channel = source[3:].lower()
+                assert (channel == "ffma") == (row["unit"] == "vector")
+                code = fuses[channel]
+                if device["sm"] in (120, 121):
+                    assert code in (0, 3) and rate == (1 if code == 0 else 0.5), key
+                else:
+                    assert code in range(6) and rate == 1 / (1 << code), key
+            else:
+                assert source == "same-SM table"
         assert math.isclose(row["rate_divisor"], 1 / rate)
         assert row["rate_limited"] is (rate < 1)
     if peak is None:

@@ -61,6 +61,19 @@ Json known(const std::string& s) { return s.empty() ? Json() : Json(s); }
 Json clocks(const Clocks& c) {
     return object({{"sm_mhz", optional_int(c.sm_mhz)}, {"memory_mhz", optional_int(c.memory_mhz)}});
 }
+Json fuse_values(const IssueRates& r) {
+    return object({{"fmla16", optional_int(r.fmla16)}, {"fmla32", optional_int(r.fmla32)},
+        {"dp", optional_int(r.dp)}, {"ffma", optional_int(r.ffma)}, {"imla0", optional_int(r.imla0)},
+        {"imla1", optional_int(r.imla1)}, {"imla2", optional_int(r.imla2)}, {"imla3", optional_int(r.imla3)},
+        {"imla4", optional_int(r.imla4)}, {"fp16", optional_int(r.fp16)}, {"fp32", optional_int(r.fp32)},
+        {"dfma", optional_int(r.dfma)}, {"dmla", optional_int(r.dmla)},
+        {"ctrl0", optional_int(r.ctrl0)}, {"ctrl1", optional_int(r.ctrl1)}});
+}
+Json throttle_ctrl(const IssueRates& r) {
+    if (!r.throttle_mask && !r.throttle_credit) return {};
+    return object({{"mask", r.throttle_mask ? Json(uint64_t(*r.throttle_mask)) : Json()},
+                   {"credit", r.throttle_credit ? Json(uint64_t(*r.throttle_credit)) : Json()}});
+}
 Json stats(const Stats& s) {
     if (s.samples.empty()) return {};
     auto bounds = std::minmax_element(s.samples.begin(), s.samples.end());
@@ -152,8 +165,7 @@ void print_json(std::ostream& out, const Report& r) {
         {"architecture", known(d.architecture)}, {"tensor_profile", d.tensor_profile},
         {"sm_reference_khz", positive(d.sm_reference_khz)},
         {"sm_reference_mhz", positive(d.sm_reference_khz / 1000.0)},
-        {"fuse_values", object({{"fmla16", optional_int(d.issue_rates.fmla16)},
-                                {"fmla32", optional_int(d.issue_rates.fmla32)}})},
+        {"fuse_values", fuse_values(d.issue_rates)}, {"throttle_ctrl", throttle_ctrl(d.issue_rates)},
         {"pci_vendor_id", known(d.pci_vendor_id)}, {"pci_device_id", known(d.pci_device_id)},
         {"pci_subsystem_vendor_id", known(d.pci_subsystem_vendor_id)},
         {"pci_subsystem_id", known(d.pci_subsystem_id)}, {"cuda_cores", optional_int(d.cuda_cores)},
@@ -241,8 +253,23 @@ void hardware(std::ostream& out, const Report& r, Style style) {
     pair("CUDA Cores", val(d.cuda_cores), "Tensor Cores", selector(d.tensor_cores));
     pair("SM Reference", fixed(d.sm_reference_khz / 1000.0, d.sm_reference_khz % 1000 ? 3 : 0) + " MHz",
          "Reference source", "cudaDevAttrClockRate");
-    pair("Fuse value (RM)", "FMLA16=" + selector(d.issue_rates.fmla16) + "  FMLA32=" + selector(d.issue_rates.fmla32),
+    const auto& f = d.issue_rates;
+    pair("Fuse values (RM)", "FMLA16=" + selector(f.fmla16) + "  FMLA32=" + selector(f.fmla32),
          "Tensor profile", d.tensor_profile);
+    out << std::setw(20) << "" << "DP=" << selector(f.dp) << "  FFMA=" << selector(f.ffma)
+        << "  IMLA0=" << selector(f.imla0) << "  IMLA1=" << selector(f.imla1)
+        << "  IMLA2=" << selector(f.imla2) << "  IMLA3=" << selector(f.imla3)
+        << "  IMLA4=" << selector(f.imla4) << '\n';
+    if (f.fp16 >= 0 || f.fp32 >= 0 || f.dfma >= 0 || f.dmla >= 0 || f.ctrl0 >= 0 || f.ctrl1 >= 0)
+        out << std::setw(20) << "" << "FP16=" << selector(f.fp16) << "  FP32=" << selector(f.fp32)
+            << "  DFMA=" << selector(f.dfma) << "  DMLA=" << selector(f.dmla)
+            << "  CTRL0=" << selector(f.ctrl0) << "  CTRL1=" << selector(f.ctrl1) << '\n';
+    if (f.throttle_mask || f.throttle_credit) {
+        out << std::setw(20) << "Throttle (RM)" << std::hex;
+        if (f.throttle_mask) out << "MASK=0x" << *f.throttle_mask;
+        if (f.throttle_credit) out << (f.throttle_mask ? "  " : "") << "CREDIT=0x" << *f.throttle_credit;
+        out << std::dec << '\n';
+    }
     pair("PCI Device ID", label(d.pci_device_id), "PCI Subsystem ID", label(d.pci_subsystem_id));
     pair("PCI Vendor ID", label(d.pci_vendor_id), "Subsystem Vendor", label(d.pci_subsystem_vendor_id));
     pair("PCIe Max", link(d.pcie_max_gen, d.pcie_max_width),

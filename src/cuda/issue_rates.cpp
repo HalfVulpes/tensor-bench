@@ -2,6 +2,7 @@
 #include "rates.hpp"
 #include <cstdio>
 #include <fcntl.h>
+#include <iterator>
 #include <sys/ioctl.h>
 #include <unistd.h>
 
@@ -47,16 +48,8 @@ struct DeviceParams {
 struct GpuInfo {
     U32 id, flags, device, subdevice, sli, board, gpu, numa;
 };
-struct Selectors {
-    uint64_t route[2];
-    uint8_t imla0, fmla16, dp, fmla32, ffma, imla1, imla2, imla3, imla4;
-};
-struct SelectorsV2 {
-    U32 count;
-    struct { U32 index, data; } entries[255];
-};
 static_assert(sizeof(Card) == 72 && sizeof(Alloc) == 48 && sizeof(Control) == 32);
-static_assert(sizeof(DeviceParams) == 56 && sizeof(Selectors) == 32 && sizeof(SelectorsV2) == 2044);
+static_assert(sizeof(DeviceParams) == 56 && sizeof(rm::SelectorsV1) == 32 && sizeof(rm::SelectorsV2) == 2044);
 
 U32 allocate(int fd, U32 root, U32 parent, U32 cls, void* params, U32 size) {
     Alloc a{root, parent, 0, cls, reinterpret_cast<uintptr_t>(params), 0, size, 0, 0};
@@ -70,6 +63,44 @@ bool query(int fd, U32 client, U32 target, U32 command, T& params) {
     return ioctl(fd, _IOWR('F', 0x2a, Control), &c) == 0 && c.status == 0;
 }
 } // namespace
+
+void rm::parse_selectors(IssueRates& rates, const SelectorsV2& v2) {
+    static constexpr int IssueRates::*fields[] = {
+        &IssueRates::fmla16, &IssueRates::dp, &IssueRates::fmla32, &IssueRates::ffma,
+        &IssueRates::imla0, &IssueRates::imla1, &IssueRates::imla2, &IssueRates::imla3,
+        &IssueRates::imla4, &IssueRates::fp16, &IssueRates::fp32, &IssueRates::dfma,
+        &IssueRates::dmla, &IssueRates::ctrl0, &IssueRates::ctrl1
+    };
+    if (v2.count > std::size(v2.entries)) return;
+    for (U32 i = 0; i < v2.count; ++i) {
+        const auto [index, data] = v2.entries[i];
+        if (index < std::size(fields) && data <= 7) rates.*fields[index] = int(data);
+    }
+}
+
+void rm::backfill_selectors(IssueRates& rates, const SelectorsV1& v1) {
+    auto fill = [](int& field, uint8_t data) {
+        if (field < 0 && data <= 7) field = data;
+    };
+    fill(rates.imla0, v1.imla0);
+    fill(rates.fmla16, v1.fmla16);
+    fill(rates.dp, v1.dp);
+    fill(rates.fmla32, v1.fmla32);
+    fill(rates.ffma, v1.ffma);
+    fill(rates.imla1, v1.imla1);
+    fill(rates.imla2, v1.imla2);
+    fill(rates.imla3, v1.imla3);
+    fill(rates.imla4, v1.imla4);
+}
+
+void rm::parse_throttle(IssueRates& rates, const SelectorsV2& ctrl) {
+    if (ctrl.count > std::size(ctrl.entries)) return;
+    for (U32 i = 0; i < ctrl.count; ++i) {
+        const auto [index, data] = ctrl.entries[i];
+        if (index == 0) rates.throttle_mask = data;
+        if (index == 1) rates.throttle_credit = data;
+    }
+}
 
 IssueRates read_issue_rates(const std::string& pci_id) {
     File ctl("/dev/nvidiactl");
@@ -97,22 +128,15 @@ IssueRates read_issue_rates(const std::string& pci_id) {
         // NV2080_CTRL_CMD_GR_GET_SM_ISSUE_RATE_MODIFIER_V2 returns index/value
         // pairs. A zero input count requests every selector the driver knows.
         IssueRates rates;
-        SelectorsV2 v2{};
-        if (query(ctl.fd, client, sub, 0x2080123c, v2) && v2.count <= 255) {
-            for (U32 i = 0; i < v2.count; ++i) {
-                auto entry = v2.entries[i];
-                if (entry.data > 7) continue;
-                if (entry.index == 0) rates.fmla16 = int(entry.data);
-                if (entry.index == 2) rates.fmla32 = int(entry.data);
-            }
-            if (rates.fmla32 >= 0 && rates.fmla16 >= 0) return rates;
-        }
-        // Older drivers have only the fixed-layout V1 getter.
-        Selectors v1{};
-        if (query(ctl.fd, client, sub, 0x20801230, v1)) {
-            if (rates.fmla16 < 0 && v1.fmla16 <= 7) rates.fmla16 = v1.fmla16;
-            if (rates.fmla32 < 0 && v1.fmla32 <= 7) rates.fmla32 = v1.fmla32;
-        }
+        rm::SelectorsV2 v2{};
+        if (query(ctl.fd, client, sub, 0x2080123c, v2)) rm::parse_selectors(rates, v2);
+        // V1 also supplies DP on Blackwell when a successful V2 reply omits it.
+        rm::SelectorsV1 v1{};
+        if (query(ctl.fd, client, sub, 0x20801230, v1)) rm::backfill_selectors(rates, v1);
+        // THROTTLE_CTRL uses the same list layout. An unsupported GET (0x56)
+        // leaves both words unavailable, distinct from a successful zero mask.
+        rm::SelectorsV2 ctrl{};
+        if (query(ctl.fd, client, sub, 0x2080123d, ctrl)) rm::parse_throttle(rates, ctrl);
         return rates;
     }
     return {};

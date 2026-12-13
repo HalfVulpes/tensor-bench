@@ -238,8 +238,8 @@ void Backend::run(Report& r) {
     if (cudaDeviceGetAttribute(&khz, cudaDevAttrClockRate, d.index) == cudaSuccess) {
         if (khz > 0) d.sm_reference_khz = khz;
     } else cudaGetLastError();
-    if (has_tensor_rate_selector(d.sm))
-        d.issue_rates = read_issue_rates(d.pci_id);
+    // Datacenter SMs can report selectors even with a single stock rate.
+    if (has_tensor_rate_selector(d.sm)) d.issue_rates = read_issue_rates(d.pci_id);
     if (d.memory_max_mhz < 0) {
         if (cudaDeviceGetAttribute(&khz, cudaDevAttrMemoryClockRate, d.index) == cudaSuccess)
             d.memory_max_mhz = khz / 1000;

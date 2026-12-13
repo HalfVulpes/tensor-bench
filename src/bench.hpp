@@ -28,6 +28,10 @@ struct Numa {
 };
 struct IssueRates {
     int fmla16 = -1, fmla32 = -1;
+    int dp = -1, ffma = -1;
+    int imla0 = -1, imla1 = -1, imla2 = -1, imla3 = -1, imla4 = -1;
+    int fp16 = -1, fp32 = -1, dfma = -1, dmla = -1, ctrl0 = -1, ctrl1 = -1;
+    std::optional<uint32_t> throttle_mask{}, throttle_credit{};
 };
 struct Device {
     int index = -1, sm = 0, multiprocessors = 0, driver_api = 0, runtime = 0, toolkit = 0;

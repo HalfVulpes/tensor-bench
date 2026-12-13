@@ -138,6 +138,85 @@ void test_architectures() {
     for (int sm : {88, 999}) REQUIRE(synthetic(device(sm), "FP32", 2, "FP32", "F32").theoretical.samples.empty());
 }
 
+void test_rm_replies() {
+    REQUIRE(!has_tensor_rate_selector(74));
+    for (int sm : {75, 80, 86, 87, 89, 90, 100, 103, 110, 120, 121, 130})
+        REQUIRE(has_tensor_rate_selector(sm));
+
+    IssueRates legacy;
+    const rm::SelectorsV1 v1{{}, 0, 1, 2, 3, 4, 7, 5, 6, 1};
+    rm::backfill_selectors(legacy, v1);
+    REQUIRE(legacy.imla0 == 0 && legacy.fmla16 == 1 && legacy.dp == 2 && legacy.fmla32 == 3);
+    REQUIRE(legacy.ffma == 4 && legacy.imla1 == 7 && legacy.imla2 == 5 && legacy.imla3 == 6);
+    REQUIRE(legacy.imla4 == 1 && legacy.fp16 < 0 && !legacy.throttle_mask && !legacy.throttle_credit);
+
+    Report report;
+    auto& f = report.device.issue_rates;
+    rm::SelectorsV2 v2{16, {{14, 6}, {13, 5}, {12, 4}, {11, 3}, {10, 2}, {9, 1},
+                            {8, 0}, {7, 7}, {6, 6}, {5, 5}, {4, 4}, {3, 3}, {2, 2},
+                            {1, 1}, {0, 0}, {255, 1}}};
+    rm::parse_selectors(f, v2);
+    rm::backfill_selectors(f, v1);
+    REQUIRE(f.fmla16 == 0 && f.dp == 1 && f.fmla32 == 2 && f.ffma == 3);
+    REQUIRE(f.imla0 == 4 && f.imla1 == 5 && f.imla2 == 6 && f.imla3 == 7 && f.imla4 == 0);
+    REQUIRE(f.fp16 == 1 && f.fp32 == 2 && f.dfma == 3 && f.dmla == 4 && f.ctrl0 == 5 && f.ctrl1 == 6);
+    rm::parse_throttle(f, {3, {{1, 0xffffffffu}, {7, 42}, {0, 0}}});
+    REQUIRE(f.throttle_mask == 0 && f.throttle_credit == 0xffffffffu);
+    std::ostringstream json, plain;
+    print_json(json, report);
+    print_table(plain, report, false);
+    for (auto s : {"\"fp16\":1", "\"fp32\":2", "\"dfma\":3", "\"dmla\":4", "\"ctrl0\":5",
+                   "\"ctrl1\":6", "\"throttle_ctrl\":{\"mask\":0,\"credit\":4294967295}"})
+        REQUIRE(json.str().find(s) != std::string::npos);
+    for (auto s : {"FP16=1", "FP32=2", "DFMA=3", "DMLA=4", "CTRL0=5", "CTRL1=6", "CREDIT=0xffffffff"})
+        REQUIRE(plain.str().find(s) != std::string::npos);
+
+    f = {};
+    v2.count = 256;
+    rm::parse_selectors(f, v2);
+    rm::parse_throttle(f, v2);
+    REQUIRE(f.fmla16 < 0 && f.ctrl1 < 0 && !f.throttle_mask && !f.throttle_credit);
+    rm::parse_selectors(f, {3, {{1, 8}, {2, 0}, {4, 0xffffffffu}}});
+    REQUIRE(f.dp < 0 && f.imla0 < 0);
+    rm::backfill_selectors(f, {{}, 255, 1, 0, 2, 3, 4, 5, 6, 7});
+    REQUIRE(f.imla0 < 0 && f.dp == 0 && f.fmla32 == 0 && f.imla4 == 7);
+    std::ostringstream missing_json, missing_plain;
+    print_json(missing_json, report);
+    print_table(missing_plain, report, false);
+    REQUIRE(missing_json.str().find("\"throttle_ctrl\":null") != std::string::npos);
+    REQUIRE(missing_json.str().find("\"imla0\":null") != std::string::npos);
+    REQUIRE(missing_plain.str().find("Throttle") == std::string::npos);
+}
+
+void require_rate(const Compute& row, int maximum, int divisor, const char* source) {
+    REQUIRE(row.sm_max_ops_per_sm_cycle == maximum);
+    REQUIRE(row.peak_ops_per_sm_cycle == maximum / divisor);
+    REQUIRE(row.sm_rate == 1.0 / divisor && row.rate_limited() == (divisor > 1));
+    REQUIRE(row.rate_source == source);
+}
+
+void test_datacenter_rates() {
+    for (int sm : {80, 90, 100}) {
+        auto d = device(sm);
+        const int half = sm == 80 ? 2048 : sm == 90 ? 4096 : 8192;
+        const int fp64 = sm == 90 ? 256 : 128;
+        require_rate(synthetic(d, "BF16", 128), half, 1, "same-SM table");
+        auto& f = d.issue_rates;
+        f.fmla16 = f.fmla32 = f.dp = f.ffma = f.imla0 = f.imla4 = 0;
+        require_rate(synthetic(d, "FP16", 128, "FP16"), half, 1, "RM FMLA16");
+        require_rate(synthetic(d, "BF16", 128), half, 1, "RM FMLA32");
+        require_rate(synthetic(d, "TF32", 64), half / 2, 1, "RM IMLA4");
+        require_rate(synthetic(d, "INT8", 256, "INT32"), half * 2, 1, "RM IMLA0");
+        require_rate(synthetic(d, "FP64", 16, "FP64"), fp64, 1, "RM DP");
+        require_rate(synthetic(d, "FP32", 2, "FP32", "F32"), sm == 80 ? 128 : 256, 1, "RM FFMA");
+        f.dp = 1;
+        f.dmla = f.dfma = 0;
+        require_rate(synthetic(d, "FP64", 16, "FP64"), fp64, 2, "RM DP");
+        f.fmla32 = 3;
+        require_rate(synthetic(d, "BF16", 128), half, 8, "RM FMLA32");
+    }
+}
+
 void test_issue_rates() {
     for (int sm : {75, 86, 89}) {
         auto d = device(sm, "NVIDIA GeForce RTX");
@@ -159,6 +238,40 @@ void test_issue_rates() {
     pro.issue_rates.fmla32 = 2;
     REQUIRE(synthetic(pro, "BF16", 128).sm_rate == 0.25);
 
+    auto ada = device(89, "NVIDIA GeForce RTX 4090");
+    auto& f = ada.issue_rates;
+    f.fmla16 = f.dp = f.ffma = f.imla0 = 0;
+    f.fmla32 = f.imla2 = f.imla4 = 1;
+    require_rate(synthetic(ada, "BF16", 128), 1024, 2, "RM FMLA32");
+    require_rate(synthetic(ada, "TF32", 64), 512, 2, "RM IMLA4");
+    require_rate(synthetic(ada, "FP8.E4M3", 256), 2048, 2, "RM IMLA2");
+    require_rate(synthetic(ada, "FP8.E5M2", 256, "FP16"), 2048, 1, "RM IMLA0");
+    f.fmla32 = f.imla2 = f.imla4 = 0;
+    require_rate(synthetic(ada, "FP16", 128), 1024, 1, "RM FMLA32");
+    require_rate(synthetic(ada, "TF32", 64), 512, 1, "RM IMLA4");
+    require_rate(synthetic(ada, "FP8.E5M2", 256), 2048, 1, "RM IMLA2");
+
+    // Independently modified channels must win over the accumulator defaults.
+    f.imla0 = 1;
+    f.imla2 = 3;
+    f.imla4 = 5;
+    f.ffma = 2;
+    require_rate(synthetic(ada, "INT8", 256, "INT32"), 2048, 2, "RM IMLA0");
+    require_rate(synthetic(ada, "INT4", 512, "INT32"), 4096, 2, "RM IMLA0");
+    require_rate(synthetic(ada, "FP8.E4M3", 256, "FP16"), 2048, 2, "RM IMLA0");
+    require_rate(synthetic(ada, "FP8.E5M2", 256), 2048, 8, "RM IMLA2");
+    require_rate(synthetic(ada, "TF32", 64), 512, 32, "RM IMLA4");
+    require_rate(synthetic(ada, "FP32", 2, "FP32", "F32"), 256, 4, "RM FFMA");
+    REQUIRE(synthetic(ada, "INT8", 8, "INT32", "I8Dot").peak_ops_per_sm_cycle == 512);
+    f.imla0 = f.imla2 = f.imla4 = -1;
+    f.fmla16 = 2;
+    f.fmla32 = 1;
+    require_rate(synthetic(ada, "FP8.E4M3", 256, "FP16"), 2048, 4, "RM FMLA16");
+    require_rate(synthetic(ada, "FP8.E5M2", 256), 2048, 2, "RM FMLA32");
+    require_rate(synthetic(ada, "TF32", 64), 512, 2, "RM FMLA32");
+}
+
+void test_blackwell_rates() {
     auto d = device(120, "NVIDIA GeForce RTX 5090");
     d.multiprocessors = 170;
     d.sm_reference_khz = 2467000;
@@ -174,38 +287,120 @@ void test_issue_rates() {
     REQUIRE(synthetic(d, "FP8.E5M2", 256).sm_max_ops_per_sm_cycle == 2048);
     REQUIRE(synthetic(d, "FP16", 128, "FP16").sm_rate == 1);
     REQUIRE(synthetic(device(120), "BF16", 128).sm_rate == 0);
-    d.issue_rates = {0, 3};
-    auto bf16 = synthetic(d, "BF16", 128);
-    REQUIRE(bf16.sm_rate == 0.5 && bf16.peak_ops_per_sm_cycle == 512);
-    REQUIRE(near(bf16.theoretical.mean(), 243.712));
-    REQUIRE(synthetic(d, "FP8.E4M3", 256).peak_ops_per_sm_cycle == 1024);
-    REQUIRE(synthetic(d, "FP16", 128, "FP16").peak_ops_per_sm_cycle == 1024);
+    require_rate(synthetic(d, "FP4.E2M1", 256), 2048, 2, "same-SM table");
+
+    // GB202 V2 omits DP. The 5090 returns a zero throttle mask, no credit.
+    rm::parse_selectors(d.issue_rates, {8, {{0, 0}, {2, 3}, {3, 0}, {4, 0},
+                                            {5, 3}, {6, 3}, {7, 0}, {8, 3}}});
+    REQUIRE(d.issue_rates.dp < 0);
+    rm::backfill_selectors(d.issue_rates, {{}, 0, 0, 0, 3, 0, 3, 3, 0, 3});
+    rm::parse_throttle(d.issue_rates, {1, {{0, 0}}});
+    rm::parse_selectors(ref.issue_rates, {10, {{0, 0}, {2, 0}, {3, 0}, {4, 0}, {5, 0},
+                                              {6, 0}, {7, 0}, {8, 0}, {9, 0}, {10, 0}}});
+    rm::backfill_selectors(ref.issue_rates, {});
+    REQUIRE(near(synthetic(d, "BF16", 128).theoretical.mean(), 243.712));
     REQUIRE(synthetic(d, "BF16", 4, "BF16", "BF16").sm_rate == 0);
-    REQUIRE(synthetic(d, "INT8", 256, "INT32").sm_rate == 0);
-    REQUIRE(synthetic(d, "NVFP4", 512).peak_ops_per_sm_cycle == 4096);
-    REQUIRE(synthetic(d, "FP4.E2M1", 256).theoretical.samples.empty());
+    REQUIRE(synthetic(d, "FP64", 16, "FP64").theoretical.samples.empty());
+
+    struct Path {
+        const char *input, *acc;
+        int ops, maximum, divisor;
+        const char* source;
+    };
+    const Path paths[] = {
+        {"FP16", "FP16", 128, 1024, 1, "RM FMLA16"},
+        {"FP16", "FP32", 128, 1024, 2, "RM FMLA32"},
+        {"BF16", "FP32", 128, 1024, 2, "RM FMLA32"},
+        {"TF32", "FP32", 64, 512, 2, "RM IMLA4"},
+        {"INT8", "INT32", 256, 2048, 1, "RM IMLA0"},
+        {"FP8.E4M3", "FP16", 256, 2048, 1, "RM IMLA0"},
+        {"FP8.E5M2", "FP16", 256, 2048, 1, "RM IMLA0"},
+        {"FP8.E4M3", "FP32", 256, 2048, 2, "RM IMLA2"},
+        {"FP8.E5M2", "FP32", 256, 2048, 2, "RM IMLA2"},
+        {"FP6.E3M2", "FP16", 256, 2048, 2, "RM IMLA1"},
+        {"FP6.E3M2", "FP32", 256, 2048, 2, "RM IMLA1"},
+        {"FP6.E2M3", "FP16", 256, 2048, 2, "RM IMLA1"},
+        {"FP6.E2M3", "FP32", 256, 2048, 2, "RM IMLA1"},
+        {"FP4.E2M1", "FP16", 256, 2048, 2, "RM IMLA1"},
+        {"FP4.E2M1", "FP32", 256, 2048, 2, "RM IMLA1"},
+        {"MXFP6.E3M2", "FP32", 256, 2048, 2, "RM IMLA1"},
+        {"MXFP6.E2M3", "FP32", 256, 2048, 2, "RM IMLA1"},
+        {"MXFP8.E4M3", "FP32", 256, 2048, 1, "same-SM table"},
+        {"MXFP8.E5M2", "FP32", 256, 2048, 1, "same-SM table"},
+        {"MXFP4", "FP32", 512, 4096, 1, "same-SM table"},
+        {"NVFP4", "FP32", 512, 4096, 1, "same-SM table"}
+    };
     Report r;
     r.device = d;
     r.options.details = true;
-    r.compute = {bf16, synthetic(d, "FP16", 128, "FP16")};
+    auto gb10 = device(121);
+    gb10.issue_rates = d.issue_rates;
+    for (const auto& p : paths) {
+        auto row = synthetic(d, p.input, p.ops, p.acc);
+        require_rate(row, p.maximum, p.divisor, p.source);
+        require_rate(synthetic(ref, p.input, p.ops, p.acc), p.maximum, 1, p.source);
+        require_rate(synthetic(gb10, p.input, p.ops, p.acc), p.maximum, p.divisor, p.source);
+        row.ops_per_sm_cycle.samples.assign(3, 0.98 * p.maximum / p.divisor);
+        r.compute.push_back(row);
+    }
+    auto fp32 = synthetic(d, "FP32", 2, "FP32", "F32");
+    auto fp64 = synthetic(d, "FP64", 2, "FP64", "F64");
+    require_rate(fp32, 256, 1, "RM FFMA");
+    REQUIRE(fp64.peak_ops_per_sm_cycle == 4 && fp64.rate_source.empty());
+    fp32.ops_per_sm_cycle.samples.assign(3, 256);
+    fp64.ops_per_sm_cycle.samples.assign(3, 4);
+    r.compute.push_back(fp32);
+    r.compute.push_back(fp64);
+    cross_check_rates(r);
+    for (const auto& row : r.compute) {
+        if (row.kernel == "F64") {
+            REQUIRE(row.rate_check.scale == 1.0 / 64 && row.sm_rate == 1 && !row.rate_limited());
+        } else REQUIRE(row.rate_check.status == "match");
+    }
     std::ostringstream plain, color, json;
     print_table(plain, r, false);
     print_table(color, r, true);
     print_json(json, r);
-    for (auto s : {"Fuse value", "FMLA32=3", "Rate limited", "TRUE 1/2~", "243.71", "2467 MHz",
+    for (auto s : {"Fuse value", "FMLA16=0", "FMLA32=3", "DP=0", "FFMA=0", "IMLA0=0", "IMLA1=3",
+                   "IMLA2=3", "IMLA3=0", "IMLA4=3", "Throttle", "MASK=0x0", "Rate limited",
+                   "TRUE 1/2 (RM FMLA32)", "TRUE 1/2 (RM IMLA1)", "243.71", "2467 MHz",
                    "SM_RATE = 512 / 1024 = 0.5", "SM_RATE = 1024 / 1024 = 1.0", "FALSE 1/1"})
         REQUIRE(plain.str().find(s) != std::string::npos);
+    for (auto s : {"TRUE 1/2~", "TRUE 1/2^", "x!", "CREDIT="}) REQUIRE(plain.str().find(s) == std::string::npos);
     REQUIRE(plain.str().find('\033') == std::string::npos);
-    REQUIRE(color.str().find("\033[1;31m      TRUE 1/2~\033[0m") != std::string::npos);
-    for (auto s : {"\"fmla32\":3", "\"rate_limited\":true", "\"sm_rate\":0.5", "\"rate_divisor\":2", "\"sm_reference_khz\":2467000",
+    REQUIRE(color.str().find("\033[1;31m       TRUE 1/2\033[0m") != std::string::npos);
+    for (auto s : {"\"fmla16\":0", "\"fmla32\":3", "\"dp\":0", "\"ffma\":0", "\"imla0\":0",
+                   "\"imla1\":3", "\"imla2\":3", "\"imla3\":0", "\"imla4\":3", "\"fp16\":null",
+                   "\"throttle_ctrl\":{\"mask\":0,\"credit\":null}", "\"rate_source\":\"RM IMLA1\"",
+                   "\"rate_limited\":true", "\"sm_rate\":0.5", "\"rate_divisor\":2", "\"sm_reference_khz\":2467000",
                    "\"sm_max_ops_per_sm_cycle\":1024", "\"peak_ops_per_sm_cycle\":512"})
         REQUIRE(json.str().find(s) != std::string::npos);
     REQUIRE(json.str().find("\"rate_limited\":false") != std::string::npos);
-    d.issue_rates.fmla32 = 7;
-    REQUIRE(synthetic(d, "BF16", 128).sm_rate == 0.5);
-    ref.issue_rates.fmla32 = 7;
-    REQUIRE(synthetic(ref, "BF16", 128).sm_rate == 1);
+
+    d.issue_rates.imla1 = 0;
+    require_rate(synthetic(d, "FP6.E3M2", 256), 2048, 1, "RM IMLA1");
+    require_rate(synthetic(d, "FP8.E4M3", 256), 2048, 2, "RM IMLA2");
+    d.issue_rates.imla1 = -1;
+    require_rate(synthetic(d, "MXFP6.E2M3", 256), 2048, 2, "same-SM table");
+    for (int code : {1, 2, 4, 5, 6, 7}) {
+        d.issue_rates.fmla32 = ref.issue_rates.fmla32 = code;
+        require_rate(synthetic(d, "BF16", 128), 1024, 2, "same-SM table");
+        require_rate(synthetic(ref, "BF16", 128), 1024, 1, "same-SM table");
+        gb10.issue_rates.imla1 = code;
+        require_rate(synthetic(gb10, "FP4.E2M1", 256), 2048, 1, "same-SM table");
+    }
+    // A present but unknown IMLA code must not select a known FMLA code.
     d.issue_rates.fmla32 = 0;
+    d.issue_rates.imla0 = d.issue_rates.imla1 = d.issue_rates.imla2 = d.issue_rates.imla4 = 7;
+    require_rate(synthetic(d, "TF32", 64), 512, 2, "same-SM table");
+    require_rate(synthetic(d, "FP8.E4M3", 256), 2048, 2, "same-SM table");
+    require_rate(synthetic(d, "FP8.E5M2", 256, "FP16"), 2048, 1, "same-SM table");
+    require_rate(synthetic(d, "MXFP6.E3M2", 256), 2048, 2, "same-SM table");
+    r.device = d;
+    r.compute = {synthetic(d, "TF32", 64)};
+    std::ostringstream fallback;
+    print_table(fallback, r, false);
+    REQUIRE(fallback.str().find("TRUE 1/2~") != std::string::npos);
     d.sm_reference_khz = 2467123;
     REQUIRE(near(synthetic(d, "BF16", 128).theoretical.mean(), 170.0 * 1024 * 2800 / 1e6));
 }
@@ -272,7 +467,7 @@ void test_cross_check() {
     rows[0].ops_per_sm_cycle.samples = {975, 975, 975};
     cross_check_rates(r);
     REQUIRE(rows[0].rate_check.status == "conflict" && rows[0].rate_check.inferred == 1);
-    REQUIRE(rows[0].sm_rate == 0.5 && rows[0].rate_source == "same-SM table");
+    REQUIRE(rows[0].sm_rate == 0.5 && rows[0].rate_source == "RM FMLA32");
     REQUIRE(rows[0].theoretical.samples == theory && rows[0].efficiency_pct == eff);
     REQUIRE(rows[2].rate_check.status == "inferred");
     std::ostringstream mismatch;
@@ -330,7 +525,10 @@ void test_memory() {
 int main() {
     test_rates();
     test_architectures();
+    test_rm_replies();
+    test_datacenter_rates();
     test_issue_rates();
+    test_blackwell_rates();
     test_cross_check();
     test_memory();
     std::cout << "Rate model tests passed\n";

@@ -5,6 +5,8 @@ Core instruction throughput, cache and memory bandwidth, transfer latency,
 and peer-to-peer access. Each compute result identifies the input format,
 accumulator, and instruction path.
 
+![RTX 5090 compute benchmark](docs/rtx5090-compute.jpg)
+
 ## Build and run
 
 Use CMake 3.22+, a C++17 compiler, CUDA Toolkit 12.8+ with NVCC, a compatible

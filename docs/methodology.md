@@ -106,20 +106,61 @@ For example, the SM 120 BF16-to-FP32 entries are 512 and 1024 operations
 per SM per cycle, so the lower rate is 1/2. The calculation applies this
 factor once.
 
-1. On SM 75, 86, 89, 120, and 121, the Linux backend attempts to query
-   [NVIDIA's public Resource Manager interface](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/main/src/common/sdk/nvidia/inc/ctrl/ctrl2080/ctrl2080gr.h).
-   It matches the device by PCI address and creates temporary handles.
-   It only requests information. The reported FMLA16 and FMLA32 selectors
-   describe the driver's current state. They cannot establish permanent
-   hardware fuse settings.
-2. A recognized selector takes precedence. Zero means full rate.
-   On SM 75, 86, and 89, codes 1 through 5 correspond to 1/2 through 1/32.
-   For missing or unrecognized codes, including nonzero Blackwell codes,
-   the program uses the product profile when available (`~`). Profiles
-   depend on the CUDA device name and may misidentify unusual SKUs.
-3. The benchmark compares measured speeds independently. An inferred
-   fraction (`^`) fills missing labels only. It never changes Theory or Eff.
-   A `!` beside Observed flags a conflict. A `?` means inconclusive.
+#### Resource Manager selectors
+
+For GPUs with SM version 75 or later, including A100, H100, and B200, the Linux backend
+matches the PCI address and uses temporary handles to query
+[NVIDIA's Resource Manager (RM)](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/main/src/common/sdk/nvidia/inc/ctrl/ctrl2080/ctrl2080gr.h).
+These GET requests report the driver's current state. They cannot establish
+permanent hardware fuse settings.
+
+- V2 (`0x2080123c`) requests all selectors and reads each by index.
+  V1 (`0x20801230`) fills any missing fields among its nine selectors.
+  This recovers DP on a Blackwell V2 reply that omits it and also works
+  when the entire V2 query fails.
+- The optional throttle query (`0x2080123d`) returns a mask, a credit value, or both.
+  A zero mask is a valid reading. An unsupported query (RM status `0x56`
+  on some Ampere and Ada drivers) leaves the controls unavailable and
+  preserves the selectors. The controls are diagnostic only.
+
+| Kernel path | Primary selector | If missing |
+| --- | --- | --- |
+| Tensor FP16 to FP16 | FMLA16 | Table |
+| Tensor FP16 or BF16 to FP32 | FMLA32 | Table |
+| Tensor TF32 to FP32 | IMLA4 | FMLA32 |
+| Unscaled FP8 E4M3 or E5M2 to FP32 | IMLA2 | FMLA32 |
+| Unscaled FP8 E4M3 or E5M2 to FP16 | IMLA0 | FMLA16 |
+| Tensor INT8 or INT4 to INT32 | IMLA0 | Table |
+| SM 120/121 FP6 or padded FP4.E2M1 to FP16 or FP32, MXFP6 to FP32 | IMLA1 | Table |
+| Tensor FP64 to FP64 | DP | Table |
+| Vector FP32 FMA | FFMA | SM arithmetic rate |
+
+Code 0 means full issue. On SM 75 through 119, codes 1 through 5 select
+`1 / (1 << code)`. On SM 120 and 121, code **3 means 1/2**. This mapping
+comes from GB202 measurements. For example, an RTX 5090 delivered 491.7
+TFLOP/s for FP8 with FP32 accumulation versus 980.8 with FP16 accumulation.
+Both paths have the same full peak. The reported codes were IMLA2 = 3
+and IMLA0 = 0. The model applies the same decoding to SM 121.
+
+Only a missing primary selector permits the alternate FMLA selector.
+An unrecognized code, including any other nonzero SM 120/121 code,
+uses the same-SM table (`~`). A rate shared by every product for an SM
+needs no product name match. For rates that vary, the CUDA name selects
+the profile and can misidentify unusual SKUs. If the profile is unknown
+and no selector resolves the rate, Theory and Eff. stay blank.
+
+On SM 120/121, the `t_fp6_fp32` column covers all IMLA1 paths above.
+Their full peak is 2048 operations per SM per cycle. IMLA1 = 3 on the
+RTX 5090 gives 1024, while IMLA1 = 0 on the RTX PRO 6000 gives 2048.
+Block-scaled MXFP8 uses `t_mxfp8_fp32` (2048), and packed MXFP4 and
+NVFP4 share `t_nvfp4_fp32` (4096). These paths use the full table rate
+independently of IMLA1 and IMLA2.
+
+#### Independent throughput check
+
+An inferred fraction (`^`) fills missing labels only. It never changes
+Theory or Eff. A `!` beside Observed flags a conflict. A `?` means
+inconclusive.
 
 The comparison uses at least two successful, non-emulated rows in the
 same unit. It uses median operations per SM per cycle, falling back to
@@ -136,7 +177,11 @@ The fastest scaled row has Observed = 1 by construction.
 
 The padded FP4 path uses K=32 and the packed FP4 paths use K=64.
 Tensor FP64 uses the table's FP64-to-FP16 ratio. Vector scales use the
-vector FP32 rate as the reference. The nearest power-of-two fraction
+architectural FP32 rate as the reference. For example, on an RTX 5090
+the vector FP64 peak is 4 operations per SM per cycle versus 256 for
+FP32. This 1/64 ratio is the expected scale. Reaching 4 counts as full
+issue, and the tensor DP selector does not change the vector peak.
+The nearest power-of-two fraction
 from 1 to 1/32 is accepted within 20% relative error. These are heuristic
 comparisons. They cannot detect uniform slowdowns or isolate hardware
 limits from instruction costs and competing workloads.
@@ -210,7 +255,15 @@ Use `--size-mib` to control the working set.
 row's status before using scores. Exit code 0 permits skipped paths, 1
 indicates a partial or failed run, and 2 indicates invalid arguments.
 
-In schema version 1, compute rows use the key `(unit, input, accumulator)`.
+In schema version 1, `device.fuse_values` contains the raw selector codes.
+In V2 index order (0–14), the keys are `fmla16`, `dp`, `fmla32`, `ffma`,
+`imla0` through `imla4`, `fp16`, `fp32`, `dfma`, `dmla`, `ctrl0`, and `ctrl1`.
+Unavailable selectors are `null`. The optional `device.throttle_ctrl` is
+`null` when unavailable. Otherwise `mask` (index 0) and `credit` (index 1)
+are unsigned 32-bit values or `null` for a missing word.
+
+Compute rows use the key `(unit, input, accumulator)`. The `rate_source`
+identifies the selected RM channel, table lookup, or measured inference.
 Check the implementation, PTX instruction, and build target when comparing
 runs. Optional SASS comes from the compiled image. The clock, measured
 throughput, and theoretical throughput arrays align by sample. The

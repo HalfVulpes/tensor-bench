@@ -11,7 +11,7 @@ struct Chip {
     const char *name, *profile;
     int cuda_cores, tensor_cores;
     int fp32, fp64, fp16, bf16, imad, dp4a;
-    int tensor64, tf32, half16, half32, bf32, int8, int4, fp8_16, fp8_32, fp6_32, nvfp4;
+    int tensor64, tf32, half16, half32, bf32, int8, int4, fp8_16, fp8_32, fp6_32, mxfp8, nvfp4;
 };
 constexpr Chip chips[] = {
 #include "sm_rates.inc"
@@ -57,26 +57,40 @@ int vector_ops(const Chip& chip, const std::string& op) {
     return 0;
 }
 
-// Compare only the same SM and the exact same input/accumulator column.
-// A known RM selector can override the stock rate, e.g. on a full-rate GeForce.
-int fp_issue_ops(const Chip& chip, const Device& d, Compute& c, int Chip::*column) {
+struct Selector {
+    int code = -1;
+    const char* source = "";
+};
+
+int issue_divisor(int sm, int code) {
+    if (code == 0) return 1;
+    if (sm < 120 && code >= 1 && code <= 5) return 1 << code;
+    // GB202 measurements put code 3 at half issue. Other nonzero SM 12.x
+    // encodings have no validated divisor.
+    if ((sm == 120 || sm == 121) && code == 3) return 2;
+    return 0;
+}
+
+// Apply the divisor to the full same-SM peak, never to a reduced SKU rate.
+int issue_ops(const Chip& chip, const Device& d, Compute& c, int Chip::*column, Selector selector) {
     if (!has_tensor_rate_selector(d.sm)) return chip.*column;
     int maximum = 0, current = 0;
+    bool uniform = true;
     for (const auto& row : chips) {
         if (row.sm != chip.sm) continue;
         maximum = std::max(maximum, row.*column);
+        if (row.*column != chip.*column) uniform = false;
         if (row.profile == d.tensor_profile) current = row.*column;
     }
     if (!maximum) return 0;
     c.sm_max_ops_per_sm_cycle = maximum;
-    const bool fp32 = c.accumulator == "FP32";
-    const int code = fp32 ? d.issue_rates.fmla32 : d.issue_rates.fmla16;
-    if (code == 0 || (d.sm < 120 && code > 0 && code <= 5)) {
-        c.rate_source = fp32 ? "RM FMLA32" : "RM FMLA16";
-        current = maximum / (1 << code);
+    if (int divisor = issue_divisor(d.sm, selector.code)) {
+        c.rate_source = selector.source;
+        current = maximum / divisor;
     } else {
-        // The legacy nonzero selector encoding is not portable to Blackwell.
-        // Keep the raw code in device metadata and use the published SKU rate.
+        // Single-profile ("all") SMs and paths common to every SKU need no
+        // name match. Variable rates still require a known product profile.
+        if (uniform) current = maximum;
         if (!current) {
             c.rate_source = "unknown SM product rate";
             return 0;
@@ -91,23 +105,42 @@ int tensor_ops(const Chip& chip, const Device& d, Compute& c) {
     if (d.tensor_profile == "none") return 0;
     const auto& in = c.input;
     const auto& acc = c.accumulator;
+    const auto& r = d.issue_rates;
+    const Selector fmla16{r.fmla16, "RM FMLA16"}, fmla32{r.fmla32, "RM FMLA32"};
+    const Selector imla0{r.imla0, "RM IMLA0"}, imla2{r.imla2, "RM IMLA2"}, imla4{r.imla4, "RM IMLA4"};
+    auto issue = [&](int Chip::*column, Selector selector = {}) {
+        return issue_ops(chip, d, c, column, selector);
+    };
     if (acc == "INT32") {
-        if (in == "INT8") return chip.int8;
-        if (in == "INT4") return chip.int4;
+        if (in == "INT8") return issue(&Chip::int8, imla0);
+        if (in == "INT4") return issue(&Chip::int4, imla0);
     }
-    if (in == "FP64" && acc == "FP64") return chip.tensor64;
+    if (in == "FP64" && acc == "FP64") return issue(&Chip::tensor64, {r.dp, "RM DP"});
+    if (in == "FP16" && acc == "FP16") return issue(&Chip::half16, fmla16);
     if (acc == "FP32") {
-        if (in == "NVFP4") return chip.nvfp4;
-        if (in == "MXFP4" && (d.sm == 120 || d.sm == 121)) return chip.nvfp4;
-        if (in == "FP6.E3M2" || in == "FP6.E2M3") return chip.fp6_32;
+        if (in == "FP16") return issue(&Chip::half32, fmla32);
+        if (in == "BF16") return issue(&Chip::bf32, fmla32);
+        if (in == "TF32") return issue(&Chip::tf32, r.imla4 < 0 ? fmla32 : imla4);
     }
-    if (in == "TF32" && acc == "FP32") return fp_issue_ops(chip, d, c, &Chip::tf32);
-    if (in == "BF16" && acc == "FP32") return fp_issue_ops(chip, d, c, &Chip::bf32);
-    if (in == "FP16" && acc == "FP32") return fp_issue_ops(chip, d, c, &Chip::half32);
-    if (in == "FP16" && acc == "FP16") return fp_issue_ops(chip, d, c, &Chip::half16);
     if (in == "FP8.E4M3" || in == "FP8.E5M2") {
-        if (acc == "FP16") return fp_issue_ops(chip, d, c, &Chip::fp8_16);
-        if (acc == "FP32") return fp_issue_ops(chip, d, c, &Chip::fp8_32);
+        if (acc == "FP16") return issue(&Chip::fp8_16, r.imla0 < 0 ? fmla16 : imla0);
+        if (acc == "FP32") return issue(&Chip::fp8_32, r.imla2 < 0 ? fmla32 : imla2);
+    }
+    const bool fp6 = in == "FP6.E3M2" || in == "FP6.E2M3";
+    if (d.sm == 120 || d.sm == 121) {
+        // Unscaled FP6 and padded E2M1 share the K=32 IMLA1 peak with MXFP6.
+        const bool mx6 = in == "MXFP6.E3M2" || in == "MXFP6.E2M3";
+        const bool unscaled = (fp6 || in == "FP4.E2M1") && (acc == "FP16" || acc == "FP32");
+        if (unscaled || (mx6 && acc == "FP32"))
+            return issue(&Chip::fp6_32, {r.imla1, "RM IMLA1"});
+        // No validated selector for these full-rate block-scaled paths.
+        if (acc == "FP32" && (in == "MXFP8.E4M3" || in == "MXFP8.E5M2"))
+            return issue(&Chip::mxfp8);
+        if (acc == "FP32" && (in == "MXFP4" || in == "NVFP4"))
+            return issue(&Chip::nvfp4);
+    } else if (acc == "FP32") {
+        if (fp6) return chip.fp6_32;
+        if (in == "NVFP4") return chip.nvfp4;
     }
     return 0;
 }
@@ -199,7 +232,12 @@ void compute_rates(const Device& d, Compute& c) {
         c.peak_basis = "no native narrow MAC";
         return;
     }
-    if (chip && c.unit == "vector") c.peak_ops_per_sm_cycle = vector_ops(*chip, c.kernel);
+    if (chip && c.unit == "vector") {
+        // Vector FP64 already includes the SM's architectural FP64 width.
+        if (c.kernel == "F32" && d.issue_rates.ffma >= 0)
+            c.peak_ops_per_sm_cycle = issue_ops(*chip, d, c, &Chip::fp32, {d.issue_rates.ffma, "RM FFMA"});
+        else c.peak_ops_per_sm_cycle = vector_ops(*chip, c.kernel);
+    }
     if (chip && c.unit == "tensor") c.peak_ops_per_sm_cycle = tensor_ops(*chip, d, c);
     if (!c.peak_ops_per_sm_cycle) c.peak_basis = "no validated dense rate for this path";
     else if (c.sm_clock_mhz.samples.empty()) c.peak_basis = "in-kernel SM clock unavailable";
