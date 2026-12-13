@@ -24,26 +24,29 @@ kernels. Warm-up, validation, and memory tests take additional time.
 ```bash
 ./build/tensor-bench --suite info
 ./build/tensor-bench --suite compute --duration 10 --details
+./build/tensor-bench --suite copy --quick
 ./build/tensor-bench --suite memory --device 0 --size-mib 512
 ./build/tensor-bench --quick --json > report.json
 ```
 
 Use `--help` for all options. To shorten compilation, target one architecture
 with `./make.sh build -DTB_CUDA_ARCHS=120a` (RTX 5090 example). CMake caches
-this choice. Python 3, `cuobjdump`, and `cu++filt` enable optional build-time
-SASS inspection.
+this choice. With Python 3, `cuobjdump`, and `cu++filt`, the build checks the
+generated SASS for unexpected memory accesses and arithmetic counts.
 
 ## Read the results
 
 - **Actual** is mean throughput in TFLOP/s or TOPS. Each multiply-add counts
-  as two operations. These register-only tests isolate instruction throughput.
+  as two operations. The timer brackets the hand-written PTX loop, excluding
+  operand loading and result stores.
 - **Theory** uses the mean in-kernel SM clock. **Eff.** is Actual divided by
   Theory. **vs Reference** shows the clock change from `cudaDevAttrClockRate`.
 - **Rate limited** shows the issue-rate fraction. A trailing `~` marks a
   product-table estimate and `^` marks a throughput estimate. **Observed**
   compares normalized measurements. A `!` flags disagreement.
-- Memory results use medians. Check the working set and latency method
-  before comparing runs.
+- **Memory** reports medians by engine. Use `--suite copy` for CUDA transfers
+  without benchmark kernels. `--suite memory` also measures SM-issued loads,
+  stores, cache access, pointer chasing, and host memory.
 
 See [measurement methods](docs/methodology.md) and the [SM rate table](src/cuda/sm_rates.csv).
 Review the GPU UUID, PCI addresses, and host details before sharing a JSON report.

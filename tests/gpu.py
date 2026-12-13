@@ -27,8 +27,10 @@ if device["memory_theoretical_GB_s"]:
     assert math.isclose(device["memory_clock_mhz"] * 0.002, device["memory_data_rate_gbps"])
     assert math.isclose(device["memory_bus_width_bits"] / 8 * device["memory_data_rate_gbps"],
                         device["memory_theoretical_GB_s"])
-if settings["suite"] == "info":
-    assert not report["compute"] and not report["memory"]
+if settings["suite"] in ("info", "memory", "copy"):
+    assert not report["compute"]
+if settings["suite"] in ("info", "compute"):
+    assert not report["memory"]
 
 
 def check(metric, count=None):
@@ -66,6 +68,9 @@ for key, row in compute.items():
         assert count == settings["samples"]
     check(row["throughput"], count)
     check(row["elapsed_ms"], count)
+    check(row["kernel_elapsed_ms"], count)
+    assert row["timer"] == "globaltimer_block_envelope"
+    assert row["elapsed_ms"]["mean"] <= row["kernel_elapsed_ms"]["mean"] * 1.01 + 0.001
     assert math.prod(row[k] for k in ("blocks", "threads_per_block", "iterations", "unroll",
                                      "independent_chains", "ops_per_thread_step")) == row["operations_per_sample"]
     if row["unit"] == "tensor" and row["build_sass"]:
@@ -148,17 +153,29 @@ for key, row in compute.items():
             assert math.isclose(inst["ops_per_sm_cycle"]["samples"][i], value * 1e6 / clocks)
 memory = {row["id"]: row for row in report["memory"]}
 assert len(memory) == len(report["memory"])
+copies = {"h2d_pinned", "d2h_pinned", "h2d_pageable", "d2h_pageable", "d2d"}
+if report["peer"] is not None:
+    copies.add("p2p_copy")
+if settings["suite"] == "copy":
+    assert memory.keys() == copies
 if settings["suite"] in ("memory", "all"):
+    assert copies <= memory.keys()
     assert {"l1", "l2", "device", "host", "d2d", "mapped", "ats", "alloc_device",
             "alloc_pinned", "alloc_host", "h2d_pinned", "d2h_pinned",
             "h2d_pageable", "d2h_pageable"} <= memory.keys()
     assert (report["peer"] is not None) == ("p2p" in memory)
 for key, row in memory.items():
+    expected_engine = ("CUDA copy" if key in copies else "Allocator" if key.startswith("alloc_")
+                       else "CPU" if key == "host" else "SM")
+    assert row["engine"] == expected_engine, key
     if row["status"] == "unsupported":
         assert row["reason"]
         continue
     assert row["status"] == "ok" and row["working_set_bytes"] > 0 and row["method"]
     assert row["latency_ns"] or row["allocation_us"]
+    if key in copies:
+        assert row["copy_GB_s"] and not row["read_GB_s"] and not row["write_GB_s"]
+        assert row["latency_kind"] == "synchronized_4B_copy"
     if row["latency_ns"]:
         assert row["latency_kind"] in ("cpu_dependent_load", "gpu_dependent_load", "synchronized_4B_copy")
     for metric in ("read", "write", "copy"):

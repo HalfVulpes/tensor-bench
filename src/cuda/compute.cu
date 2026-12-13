@@ -14,7 +14,6 @@ namespace {
 using namespace ops;
 
 enum Target { base, turing, ampere, int4, fp64mma, fp8mma, blackwell12 };
-constexpr int unroll = 8;
 constexpr int threads = 128;
 
 // Check the actual selected image as well as the GPU. The forward-compatible
@@ -50,15 +49,10 @@ const char* requirement(Target t) {
     return "";
 }
 
-template<class Op> constexpr int chains = Op::tensor ? 4 : 8;
-template<class Op> struct Inputs {
-    using T = typename Op::Scalar;
-    T positive[chains<Op>], alternate[chains<Op>], multiplier;
-};
-
 // Take both timestamps on the same thread. Subtract within a block, since
 // clock64 offsets need not agree across SMs. Only one lane writes a record.
 struct TickSpan { unsigned long long cycles, ns; };
+struct Interval { unsigned long long cycles, start_ns, end_ns; };
 __device__ __forceinline__ TickSpan timestamp() {
     TickSpan t;
     asm volatile("mov.u64 %0, %%clock64; mov.u64 %1, %%globaltimer;"
@@ -66,33 +60,40 @@ __device__ __forceinline__ TickSpan timestamp() {
     return t;
 }
 template<class Op, Target target>
-__global__ void throughput(typename Op::Scalar* out, Inputs<Op> in, int iterations, TickSpan* spans) {
+__global__ void throughput(typename Op::Scalar* out,
+                           const volatile Inputs<typename Op::Scalar>* params, Interval* spans) {
 #ifdef __CUDA_ARCH__
     if constexpr (compiled(target, __CUDA_ARCH__ / 10, TB_MMA_12X)) {
-        typename Op::Scalar c[chains<Op>][Op::regs]{};
-        auto begin = timestamp();
-        #pragma unroll 1
-        for (int i = 0; i < iterations; ++i) {
-            #pragma unroll
-            for (int j = 0; j < unroll; ++j) {
-                #pragma unroll
-                for (int k = 0; k < chains<Op>; ++k) {
-                    auto a = (j & 1) ? in.alternate[k] : in.positive[k];
-                    Op::step(c[k], a, in.multiplier);
-                }
-            }
+        using T = typename Op::Scalar;
+        T c[Op::chains * Op::regs]{};
+        // Volatile reads prevent constant folding and rematerialization.
+        // All lanes preload the same operands before the start barrier.
+        Inputs<T> in;
+        in.iterations = params->iterations;
+        #pragma unroll
+        for (int q = 0; q < (Op::tensor ? 4 : 1); ++q) in.a[q] = params->a[q];
+        #pragma unroll
+        for (int q = 0; q < (Op::tensor ? 2 : 1); ++q) {
+            in.positive[q] = params->positive[q];
+            in.alternate[q] = params->alternate[q];
         }
+        __syncthreads();
+        auto begin = timestamp();
+        Op::run(c, in);
+        __syncthreads();
         auto end = timestamp();
         if (threadIdx.x == 0)
-            spans[blockIdx.x] = {end.cycles - begin.cycles, end.ns - begin.ns};
-        // Consume every accumulator. Separate planes keep stores coalesced.
+            spans[blockIdx.x] = {end.cycles - begin.cycles, begin.ns, end.ns};
+        // Only the correctness launch needs the actual results. The timed
+        // launch writes one timestamp record per block after the loop.
+        if (!out) return;
         int tid = blockIdx.x * blockDim.x + threadIdx.x;
         int stride = gridDim.x * blockDim.x;
         #pragma unroll
-        for (int k = 0; k < chains<Op>; ++k) {
+        for (int k = 0; k < Op::chains; ++k) {
             #pragma unroll
             for (int j = 0; j < Op::regs; ++j)
-                out[tid + (k * Op::regs + j) * stride] = c[k][j];
+                out[tid + (k * Op::regs + j) * stride] = c[k * Op::regs + j];
         }
     }
 #endif
@@ -124,27 +125,36 @@ struct Runner {
     double target_ms = 0;
     Buffer output;
     Buffer spans;
-    std::vector<TickSpan> host_spans;
+    std::vector<Interval> host_spans;
     Timer timer;
     Runner(Report& r, const Monitor& telemetry)
-        : report(r), monitor(telemetry), output(size_t(r.device.multiprocessors) * 8 * threads * 64),
-          spans(r.device.multiprocessors * 8 * sizeof(TickSpan)),
+        : report(r), monitor(telemetry), output(32 * 64),
+          spans(r.device.multiprocessors * 8 * sizeof(Interval)),
           host_spans(r.device.multiprocessors * 8) {
         image_info<<<1, 1>>>(output.as<int>());
         CUDA_CHECK(cudaGetLastError());
         CUDA_CHECK(cudaMemcpy(arch, output.p, sizeof arch, cudaMemcpyDeviceToHost));
     }
 
-    double clock_mhz() {
-        CUDA_CHECK(cudaMemcpy(host_spans.data(), spans.p, host_spans.size() * sizeof(TickSpan),
+    double record_interval(Compute& row) {
+        CUDA_CHECK(cudaMemcpy(host_spans.data(), spans.p, row.blocks * sizeof(Interval),
                               cudaMemcpyDeviceToHost));
+        // globaltimer is common across SMs. Use the envelope, not the sum or
+        // mean of overlapping block runtimes, for device-wide throughput.
+        auto first = host_spans.front().start_ns, last = host_spans.front().end_ns;
         double cycles = 0, ns = 0;
-        for (auto t : host_spans) {
-            if (!t.cycles || !t.ns) return 0;
+        for (int i = 0; i < row.blocks; ++i) {
+            const auto& t = host_spans[i];
+            if (t.end_ns <= t.start_ns) throw std::runtime_error("invalid compute timer interval");
+            first = std::min(first, t.start_ns);
+            last = std::max(last, t.end_ns);
             cycles += t.cycles;
-            ns += t.ns;
+            ns += t.end_ns - t.start_ns;
         }
-        return cycles * 1000 / ns;
+        row.sm_clock_mhz.add(cycles * 1000 / ns);
+        const double ms = (last - first) / 1e6;
+        row.elapsed_ms.add(ms);
+        return ms;
     }
 
     template<class Op, Target target = base>
@@ -174,14 +184,20 @@ struct Runner {
             if (arch[0] == report.device.sm)
                 row.build_sass = sass(row.image, row.kernel);
 #endif
-            Inputs<Op> in;
-            in.multiplier = one;
-            for (int k = 0; k < chains<Op>; ++k)
-                in.positive[k] = in.alternate[k] = one;
+            Inputs<T> in;
+            for (auto& a : in.a) a = one;
+            for (auto& a : in.positive) a = one;
+            for (auto& a : in.alternate) a = one;
+            Buffer params(sizeof in);
+            auto upload = [&](int iterations) {
+                in.iterations = iterations;
+                CUDA_CHECK(cudaMemcpy(params.p, &in, sizeof in, cudaMemcpyHostToDevice));
+            };
             auto verify = [&](T want) {
-                throughput<Op, target><<<1, 32>>>(output.as<T>(), in, 1, spans.as<TickSpan>());
+                upload(1);
+                throughput<Op, target><<<1, 32>>>(output.as<T>(), params.as<Inputs<T>>(), spans.as<Interval>());
                 CUDA_CHECK(cudaGetLastError());
-                T got[32 * chains<Op> * Op::regs];
+                T got[32 * Op::chains * Op::regs];
                 CUDA_CHECK(cudaMemcpy(got, output.p, sizeof got, cudaMemcpyDeviceToHost));
                 for (T value : got)
                     if (value != want) throw std::runtime_error("MAC check failed: got " +
@@ -192,44 +208,47 @@ struct Runner {
             // widths identical data. Check sign extension on a real overflow.
             if constexpr (std::is_same_v<Op, Narrow<8>> || std::is_same_v<Op, Narrow<16>>) {
                 const Word x = row.input == "INT8" ? 127u : 32767u;
-                in.multiplier = x;
-                for (int k = 0; k < chains<Op>; ++k)
-                    in.positive[k] = in.alternate[k] = x;
+                in.a[0] = x;
+                in.positive[0] = in.alternate[0] = x;
                 Word mask = row.accumulator == "INT8" ? 255u : 65535u;
                 Word wrapped = (unroll * x * x) & mask;
                 if (wrapped > mask / 2) wrapped |= ~mask;
                 verify(wrapped);
                 minus = 0u - x;
             }
-            // Alternating signs avoids floating point accumulator stagnation.
+            // Equal positive and negative contributions keep accumulators bounded.
             for (auto& a : in.alternate) a = minus;
             verify(T(0));
-            row.blocks = report.device.multiprocessors * 8;
+            int resident;
+            CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                &resident, throughput<Op, target>, threads, 0));
+            if (resident < 1) throw std::runtime_error("no resident compute blocks");
+            row.blocks = report.device.multiprocessors * std::min(8, resident);
             row.threads = threads;
-            row.chains = chains<Op>;
+            row.chains = Op::chains;
             row.unroll = unroll;
             row.ops_per_thread_step = Op::operations;
             row.instructions_per_step = Op::instructions;
-            auto run = [&](int iters) {
+            auto run = [&] {
                 return timer.ms([&] {
-                    throughput<Op, target><<<row.blocks, threads>>>(output.as<T>(), in, iters, spans.as<TickSpan>());
+                    throughput<Op, target><<<row.blocks, threads>>>(
+                        nullptr, params.as<Inputs<T>>(), spans.as<Interval>());
                 });
             };
-            run(8);
-            double pilot = run(64);
+            upload(8);
+            run();
+            upload(64);
+            double pilot = run();
             // Aim for millisecond-scale samples even on low-rate FP64 paths.
             row.iterations = int(std::clamp(64.0 * 4.0 / std::max(0.001, pilot), 8.0, 65536.0));
             row.operations = uint64_t(row.blocks) * threads * row.iterations *
                              unroll * row.chains * Op::operations;
-            for (int i = 0; i < report.options.warmup; ++i) run(row.iterations);
+            upload(row.iterations);
+            for (int i = 0; i < report.options.warmup; ++i) run();
             double measured_ms = 0;
             while (measured_ms < target_ms || row.elapsed_ms.samples.size() < size_t(report.options.samples)) {
-                double ms = run(row.iterations);
-                row.elapsed_ms.add(ms);
-                measured_ms += ms;
-                // The host copy is outside the start/stop CUDA events.
-                double mhz = clock_mhz();
-                if (mhz > 0) row.sm_clock_mhz.add(mhz);
+                row.kernel_ms.add(run());
+                measured_ms += record_interval(row);
             }
             row.clocks = monitor.snapshot();
             compute_rates(report.device, row);

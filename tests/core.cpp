@@ -104,5 +104,8 @@ int main() {
     REQUIRE(tb::parse(4, timed).duration_s == 2);
     char* fast[] = {name, quick};
     REQUIRE(tb::parse(2, fast).duration_s == 0);
+    char suite[] = "--suite", copy[] = "copy";
+    char* transfers[] = {name, suite, copy};
+    REQUIRE(tb::parse(3, transfers).suite == "copy");
     std::cout << "Core tests passed\n";
 }

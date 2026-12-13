@@ -250,7 +250,8 @@ void Backend::run(Report& r) {
         compute(r, monitor);
         cross_check_rates(r);
     }
-    if (r.options.suite == "all" || r.options.suite == "memory") memory(r, monitor);
+    if (r.options.suite == "all" || r.options.suite == "memory" || r.options.suite == "copy")
+        memory(r, monitor);
     d.memory_clock_mhz = monitor.snapshot().memory_mhz;
     if (d.memory_clock_mhz > 0) d.memory_clock_source = "NVML snapshot";
     for (const auto& m : r.memory) {

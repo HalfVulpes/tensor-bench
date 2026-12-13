@@ -91,6 +91,7 @@ Json compute_row(const Compute& c) {
         {"library", c.library}, {"instruction", c.instruction}, {"implementation", c.implementation},
         {"status", c.status}, {"reason", c.reason}, {"metric", c.metric()},
         {"throughput", stats(c.throughput)}, {"elapsed_ms", stats(c.elapsed_ms)},
+        {"kernel_elapsed_ms", stats(c.kernel_ms)},
         {"sample_count", uint64_t(c.elapsed_ms.samples.size())},
         {"clock_delta_mhz", c.clock_delta_mhz ? Json(*c.clock_delta_mhz) : Json()},
         {"clock_delta_pct", c.clock_delta_pct ? Json(*c.clock_delta_pct) : Json()},
@@ -102,12 +103,12 @@ Json compute_row(const Compute& c) {
         {"rate_check", comparison},
         {"efficiency_pct", positive(c.efficiency_pct)}, {"instruction_throughput", instructions},
         {"operations_per_sample", c.operations}, {"blocks", c.blocks}, {"threads_per_block", c.threads},
-        {"clock_snapshot_after", clocks(c.clocks)}, {"timer", "cudaEvent"},
+        {"clock_snapshot_after", clocks(c.clocks)}, {"timer", "globaltimer_block_envelope"},
         {"unroll", c.unroll}, {"ops_per_thread_step", c.ops_per_thread_step},
         {"iterations", c.iterations}, {"independent_chains", c.chains}});
 }
 Json memory_row(const Memory& m) {
-    return object({{"id", m.id}, {"path", m.path}, {"allocation", m.allocation},
+    return object({{"id", m.id}, {"path", m.path}, {"allocation", m.allocation}, {"engine", m.engine},
         {"theoretical_GB_s", positive(m.peak_gb_s)}, {"peak_basis", known(m.peak_basis)},
         {"bandwidth_clock_mhz", optional_int(m.bandwidth_clock_mhz)},
         {"read_efficiency_pct", positive(m.efficiency(m.read))},
@@ -329,7 +330,7 @@ void rates(std::ostream& out, const Report& r, Style style) {
             << (c.rate_limited() ? style.limited : "") << std::setw(15) << limit_label(c) << style.reset
             << (conflict ? style.warn : "") << std::setw(11) << observed << style.reset << '\n';
     }
-    out << "\nTheory uses mean in-kernel MHz. Clock changes are relative to cudaDevAttrClockRate.\n"
+    out << "\nThroughput uses the in-kernel math interval. Theory uses mean in-kernel MHz.\n"
         << "Eff. uses mean Actual / Theory. %! flags a measurement above the modeled rate.\n"
         << "Rate limited uses ~ for product data, ^ for measured ratios and ? for inconclusive results.\n"
         << "Observed compares normalized speeds within each unit. ! marks disagreement.\n";
@@ -337,7 +338,12 @@ void rates(std::ostream& out, const Report& r, Style style) {
 
 void compute_table(std::ostream& out, const Report& r, Style style) {
     out << '\n' << style.title << "01   COMPUTE" << style.reset
-        << "   mean dense INT TOPS / FP TFLOP/s   |   CUDA inline PTX   |   2 ops/MAC\n\n";
+        << "   mean dense INT TOPS / FP TFLOP/s   |   CUDA inline PTX   |   2 ops/MAC\n";
+    const bool audited = std::all_of(r.compute.begin(), r.compute.end(), [](const Compute& row) {
+        return row.status != "ok" || !row.build_sass.empty();
+    });
+    out << "Build-time SASS check   " << (audited ? "register-only arithmetic loops" : "incomplete or unavailable")
+        << "\n\n";
     if (r.options.matrix) grid(out, r, style);
     else rates(out, r, style);
     auto skipped = std::count_if(r.compute.begin(), r.compute.end(),
@@ -373,15 +379,16 @@ void compute_table(std::ostream& out, const Report& r, Style style) {
 void memory_table(std::ostream& out, const Report& r, Style style) {
     out << '\n' << style.title << "02   MEMORY" << style.reset
         << "   GB/s   |   dependent load or synchronized 4-byte copy\n\n"
-        << std::left << std::setw(26) << "Path / host allocation" << std::right
+        << std::left << std::setw(12) << "Engine" << std::setw(26) << "Path / host allocation" << std::right
         << std::setw(9) << "Set" << std::setw(9) << "Read" << std::setw(9) << "Write"
         << std::setw(9) << "Copy" << std::setw(9) << "Peak" << std::setw(13) << "Eff % R/W"
-        << std::setw(10) << "Lat ns" << '\n' << style.dim << std::string(94, '-') << style.reset << '\n';
+        << std::setw(10) << "Lat ns" << '\n' << style.dim << std::string(106, '-') << style.reset << '\n';
     for (const auto& m : r.memory) {
         if (m.id.rfind("alloc_", 0) == 0 || m.status == "unsupported") continue;
         bool host_copy = m.id.rfind("h2d_", 0) == 0 || m.id.rfind("d2h_", 0) == 0;
         std::string name = host_copy ? m.path + " " + m.allocation : m.path;
-        out << std::left << std::setw(26) << name << std::right << std::setw(9) << bytes(m.bytes);
+        out << std::left << std::setw(12) << m.engine << std::setw(26) << name << std::right
+            << std::setw(9) << bytes(m.bytes);
         if (m.status == "error") {
             out << style.warn << "  ERR  " << m.reason << style.reset;
         } else {
@@ -404,7 +411,8 @@ void memory_table(std::ostream& out, const Report& r, Style style) {
         out << "   " << m.allocation << " " << (m.status == "ok" ? number(m.allocation_us) : m.reason);
     }
     if (allocations) out << '\n';
-    out << "Cache levels are targets. Copy counts payload once and shows one efficiency.\n";
+    out << "CUDA copy uses the runtime transfer API. SM rows use load/store kernels.\n"
+        << "Cache levels are targets. Copy counts payload once and shows one efficiency.\n";
     for (const auto& m : r.memory) {
         if (m.status == "unsupported") out << "  " << m.path << " skipped   " << m.reason << '\n';
         else if (r.options.details)

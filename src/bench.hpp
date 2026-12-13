@@ -67,7 +67,7 @@ struct Compute {
     std::string metric() const { return input.rfind("INT", 0) == 0 ? "TOPS" : "TFLOP/s"; }
     int blocks = 0, threads = 0, iterations = 0, chains = 0, unroll = 0, ops_per_thread_step = 0;
     uint64_t operations = 0;
-    Stats throughput, elapsed_ms;
+    Stats throughput, elapsed_ms, kernel_ms;
     // Only explicit arithmetic PTX in the inner loop, counted across warps.
     int instructions_per_step = 1;
     uint64_t warp_instructions = 0;
@@ -83,6 +83,7 @@ struct Compute {
 };
 struct Memory {
     Clocks clocks;
+    std::string engine;
     std::string latency_kind;
     int read_passes = 0;
     std::string id, path, allocation, method;

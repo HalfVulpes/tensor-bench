@@ -34,6 +34,11 @@ void test(Report& r, const Monitor& monitor, const char* id, std::string path, c
           size_t bytes, std::string method, F run) {
     Memory m;
     m.id = id;
+    if (m.id.rfind("alloc_", 0) == 0) m.engine = "Allocator";
+    else if (m.id == "host") m.engine = "CPU";
+    else if (m.id == "d2d" || m.id == "p2p_copy" || m.id.rfind("h2d_", 0) == 0 ||
+             m.id.rfind("d2h_", 0) == 0) m.engine = "CUDA copy";
+    else m.engine = "SM";
     m.path = std::move(path);
     m.allocation = allocation;
     m.bytes = bytes;
@@ -82,44 +87,65 @@ constexpr unsigned words_per_line = line_bytes / sizeof(unsigned);
 constexpr int steps = 16384;
 constexpr size_t l1_bytes = 16 * 1024;
 
+// Run four 16-byte transactions per trip. Only the tail may be partial.
+// The caller checks the first address, so the first transaction is unconditional.
+#define TB_ADVANCE "add.u64 ptr, ptr, stride; setp.lt.u64 valid, ptr, end;\n\t"
+#define TB_WALK(OP) \
+    OP TB_ADVANCE "@valid " OP TB_ADVANCE "@valid " OP TB_ADVANCE "@valid " OP TB_ADVANCE \
+    "@valid bra walk;\n\t"
+#define TB_RANGE \
+    ".reg .pred valid; .reg .u64 ptr, stride, end; .reg .b32 v<4>;\n\t" \
+    "mov.u64 ptr, %0; mov.u64 end, %1; mov.u64 stride, %2;\n\t"
+
 __global__ void write_stream(uint4* data, size_t count, unsigned seed) {
-    for (size_t i = blockDim.x * blockIdx.x + threadIdx.x; i < count; i += blockDim.x * gridDim.x) {
-        unsigned x = unsigned(i) * 2654435761u + seed;
-        data[i] = make_uint4(x, ~x, x ^ seed, x + seed);
-    }
+    const unsigned tid = blockDim.x * blockIdx.x + threadIdx.x;
+    if (tid >= count) return;
+    const size_t stride = size_t(blockDim.x) * gridDim.x * sizeof(uint4);
+    // Compute a different store pattern per thread before entering the loop.
+    const unsigned x = tid * 2654435761u + seed;
+    asm volatile("{" TB_RANGE "walk:\n\t"
+        TB_WALK("st.global.v4.u32 [ptr], {%3,%4,%5,%6};\n\t") "}"
+        :: "l"(data + tid), "l"(data + count), "l"(stride),
+           "r"(x), "r"(~x), "r"(x ^ seed), "r"(x + seed) : "memory");
 }
 
-template<bool l1>
-__device__ __forceinline__ uint4 load128(const uint4* p) {
-    uint4 v;
-    if constexpr (l1)
-        asm volatile("ld.global.ca.v4.u32 {%0,%1,%2,%3}, [%4];"
-            : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p) : "memory");
-    else
-        asm volatile("ld.global.cg.v4.u32 {%0,%1,%2,%3}, [%4];"
-            : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p) : "memory");
-    return v;
+__global__ void read_stream(const uint4* data, size_t count) {
+    const unsigned tid = blockDim.x * blockIdx.x + threadIdx.x;
+    if (tid >= count) return;
+    const size_t stride = size_t(blockDim.x) * gridDim.x * sizeof(uint4);
+    // Volatile PTX loads survive even without a reduction or a sink store.
+    asm volatile("{" TB_RANGE "walk:\n\t"
+        TB_WALK("ld.volatile.global.v4.u32 {v0,v1,v2,v3}, [ptr];\n\t") "}"
+        :: "l"(data + tid), "l"(data + count), "l"(stride) : "memory");
 }
+#undef TB_RANGE
+#undef TB_WALK
+#undef TB_ADVANCE
 
+// Cache operators require ordinary loads. Keep each load live with two
+// ternary XORs. Write one checksum word per thread across all passes.
+#define TB_CACHE(OP) \
+    "{ .reg .pred more; .reg .u64 ptr; .reg .u32 passes; .reg .b32 v<4>, sum;\n\t" \
+    "mov.u32 passes, %4; mov.b32 sum, 0;\n\t" \
+    "next_pass: mov.u64 ptr, %1;\n\t" \
+    "read_line: " OP " {v0,v1,v2,v3}, [ptr];\n\t" \
+    "lop3.b32 sum, sum, v0, v1, 0x96; lop3.b32 sum, sum, v2, v3, 0x96;\n\t" \
+    "add.u64 ptr, ptr, %3; setp.lt.u64 more, ptr, %2; @more bra read_line;\n\t" \
+    "sub.u32 passes, passes, 1; setp.ne.u32 more, passes, 0; @more bra next_pass;\n\t" \
+    "mov.b32 %0, sum; }" \
+    : "=r"(checksum) : "l"(data + first), "l"(data + count), "l"(stride), "r"(passes) : "memory"
 template<bool l1>
-__global__ void read_stream(const uint4* data, size_t count, int passes, unsigned* sink) {
-    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
-    const int first = l1 ? threadIdx.x : tid;
-    const int stride = l1 ? blockDim.x : blockDim.x * gridDim.x;
-    uint4 sum{};
-    #pragma unroll 1
-    for (int pass = 0; pass < passes; ++pass) {
-        #pragma unroll 4
-        for (size_t j = first; j < count; j += stride) {
-            auto v = load128<l1>(data + j);
-            sum.x += v.x;
-            sum.y += v.y;
-            sum.z += v.z;
-            sum.w += v.w;
-        }
-    }
-    sink[tid] = sum.x ^ sum.y ^ sum.z ^ sum.w;
+__global__ void read_cache(const uint4* data, size_t count, int passes, unsigned* sink) {
+    const unsigned tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned first = l1 ? threadIdx.x : tid;
+    if (first >= count) return;
+    const size_t stride = size_t(l1 ? blockDim.x : blockDim.x * gridDim.x) * sizeof(uint4);
+    unsigned checksum;
+    if constexpr (l1) asm volatile(TB_CACHE("ld.global.ca.v4.u32"));
+    else asm volatile(TB_CACHE("ld.global.cg.v4.u32"));
+    sink[tid] = checksum;
 }
+#undef TB_CACHE
 
 // Sattolo's shuffle creates exactly one cycle. Following the next index is
 // a true data dependency. Store one link per 128 B to reduce spatial hits.
@@ -130,24 +156,33 @@ std::vector<unsigned> make_links(size_t bytes) {
     for (size_t i = next.size() - 1; i > 0; --i) std::swap(next[i], next[rng() % i]);
     return next;
 }
-__global__ void scatter_links(unsigned* data, const unsigned* next, size_t n) {
+// Store absolute addresses once so each dependent load supplies the
+// next address directly. Index scaling is outside the latency interval.
+using Address = unsigned long long;
+constexpr size_t addresses_per_line = line_bytes / sizeof(Address);
+__global__ void scatter_links(Address* data, const unsigned* next, size_t n) {
     size_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) data[i * words_per_line] = next[i];
+    if (i < n) data[i * addresses_per_line] = reinterpret_cast<Address>(data + next[i] * addresses_per_line);
 }
+#define TB_LOAD4(OP) OP OP OP OP
+#define TB_CHASE(OP) \
+    "{ .reg .pred again; .reg .u32 n; mov.u32 n, %1;\n\t" \
+    "follow: " TB_LOAD4(TB_LOAD4(OP)) TB_LOAD4(TB_LOAD4(OP)) \
+    "sub.u32 n, n, 1; setp.ne.u32 again, n, 0; @again bra.uni follow; }" \
+    : "+l"(address) : "n"(steps / 32) : "memory"
 template<bool l1>
-__global__ void chase(const unsigned* data, unsigned* cursor) {
-    unsigned index = *cursor;
-    #pragma unroll 32
-    for (int i = 0; i < steps; ++i) {
-        const unsigned* p = data + size_t(index) * words_per_line;
-        if constexpr (l1) asm volatile("ld.global.ca.u32 %0, [%1];" : "=r"(index) : "l"(p) : "memory");
-        else asm volatile("ld.global.cg.u32 %0, [%1];" : "=r"(index) : "l"(p) : "memory");
-    }
-    *cursor = index;
+__global__ void chase(Address* cursor) {
+    static_assert(steps % 32 == 0);
+    Address address = *cursor;
+    if constexpr (l1) asm volatile(TB_CHASE("ld.global.ca.u64 %0, [%0];\n\t"));
+    else asm volatile(TB_CHASE("ld.global.cg.u64 %0, [%0];\n\t"));
+    *cursor = address;
 }
+#undef TB_CHASE
+#undef TB_LOAD4
 
 enum class Level { l1, l2, stream, remote };
-const char* load_method = "CUDA events, ld.global.cg.v4.u32, 16384 dependent random loads/sample, 128 B stride";
+const char* load_method = "CUDA events, volatile 128-bit reads, 16384 dependent 64-bit loads/sample, 128 B stride";
 void gpu_access(const Report& r, Memory& m, void* ptr, Level level, const Monitor* monitor = nullptr) {
     const int blocks = r.device.multiprocessors * 8;
     const bool l1 = level == Level::l1;
@@ -158,13 +193,14 @@ void gpu_access(const Report& r, Memory& m, void* ptr, Level level, const Monito
     m.read_passes = passes;
     m.latency_kind = "gpu_dependent_load";
     auto data = static_cast<uint4*>(ptr);
-    Buffer sink(blocks * block_size * sizeof(unsigned));
+    Buffer sink((l1 || level == Level::l2) ? blocks * block_size * sizeof(unsigned) : 0);
     Timer timer;
     unsigned seed = 123;
     auto write = [&] { write_stream<<<blocks, block_size>>>(data, count, seed++); };
     auto read = [&] {
-        if (l1) read_stream<true><<<blocks, block_size>>>(data, count, passes, sink.as<unsigned>());
-        else read_stream<false><<<blocks, block_size>>>(data, count, passes, sink.as<unsigned>());
+        if (l1) read_cache<true><<<blocks, block_size>>>(data, count, passes, sink.as<unsigned>());
+        else if (level == Level::l2) read_cache<false><<<blocks, block_size>>>(data, count, passes, sink.as<unsigned>());
+        else read_stream<<<blocks, block_size>>>(data, count);
     };
     write();
     CUDA_CHECK(cudaGetLastError());
@@ -173,55 +209,88 @@ void gpu_access(const Report& r, Memory& m, void* ptr, Level level, const Monito
     m.read = sample(r.options, [&] { return bytes_per_pass * passes / (timer.ms(read) * 1e6); });
 
     if (monitor) m.bandwidth_clock_mhz = monitor->snapshot().memory_mhz;
+    if (level == Level::stream) {
+        // Check the last (possibly partial) grid stride before installing links.
+        uint4 tail;
+        CUDA_CHECK(cudaMemcpy(&tail, data + count - 1, sizeof tail, cudaMemcpyDeviceToHost));
+        const unsigned tid = (count - 1) % (blocks * block_size);
+        const unsigned x = tid * 2654435761u + (seed - 1);
+        if (tail.x != x || tail.y != ~x || tail.z != (x ^ (seed - 1)) || tail.w != x + (seed - 1))
+            throw std::runtime_error("stream store verification failed");
+    }
     auto links = make_links(m.bytes);
     Buffer next(links.size() * sizeof(unsigned));
     CUDA_CHECK(cudaMemcpy(next.p, links.data(), links.size() * sizeof(unsigned), cudaMemcpyHostToDevice));
-    scatter_links<<<(links.size() + 255) / 256, 256>>>(static_cast<unsigned*>(ptr),
+    scatter_links<<<(links.size() + 255) / 256, 256>>>(static_cast<Address*>(ptr),
                                                      next.as<unsigned>(), links.size());
     CUDA_CHECK(cudaGetLastError());
-    Buffer position(sizeof(unsigned));
-    auto cursor = position.as<unsigned>();
-    CUDA_CHECK(cudaMemset(cursor, 0, sizeof(unsigned)));
+    Buffer position(sizeof(Address));
+    auto cursor = position.as<Address>();
+    Address base = reinterpret_cast<Address>(ptr);
+    CUDA_CHECK(cudaMemcpy(cursor, &base, sizeof base, cudaMemcpyHostToDevice));
     m.latency_ns = sample(r.options, [&] {
         if (level == Level::l2) {
             // Re-prime every sample. The start event follows this read on
             // the same stream and the cursor lives in a different buffer.
-            read_stream<false><<<blocks, block_size>>>(data, count, 1, sink.as<unsigned>());
+            read_cache<false><<<blocks, block_size>>>(data, count, 1, sink.as<unsigned>());
             CUDA_CHECK(cudaGetLastError());
         }
         double ms = timer.ms([&] {
-            if (l1) chase<true><<<1, 1>>>(static_cast<unsigned*>(ptr), cursor);
-            else chase<false><<<1, 1>>>(static_cast<unsigned*>(ptr), cursor);
+            if (l1) chase<true><<<1, 1>>>(cursor);
+            else chase<false><<<1, 1>>>(cursor);
         });
         return ms * 1e6 / steps;
     });
-    unsigned got, want = 0;
+    Address got;
+    unsigned want = 0;
     CUDA_CHECK(cudaMemcpy(&got, cursor, sizeof got, cudaMemcpyDeviceToHost));
     for (int i = 0; i < (r.options.warmup + r.options.samples) * steps; ++i) want = links[want];
-    if (got != want) throw std::runtime_error("pointer chase verification failed");
+    if (got != base + size_t(want) * line_bytes) throw std::runtime_error("pointer chase verification failed");
 }
 
-void copy_test(const Options& o, Memory& m, void* dst, const void* src, cudaMemcpyKind kind) {
+// Prepare copy sources through the host before timing. The copy-only suite
+// launches no user kernels, including for initialization and validation.
+void seed_device(void* dst, size_t bytes) {
+    std::vector<unsigned> chunk(std::min(bytes, MiB) / sizeof(unsigned));
+    std::mt19937 rng(42);
+    for (auto& x : chunk) x = rng();
+    for (size_t i = 0; i < bytes; i += MiB) {
+        size_t length = std::min(MiB, bytes - i);
+        reinterpret_cast<unsigned char*>(chunk.data())[length - 1] = 0x1c;
+        CUDA_CHECK(cudaMemcpy(static_cast<char*>(dst) + i, chunk.data(), length, cudaMemcpyHostToDevice));
+    }
+}
+
+void copy_test(const Options& o, Memory& m, void* dst, const void* src, cudaMemcpyKind kind,
+               bool pageable = false, int peer = -1) {
     m.latency_kind = "synchronized_4B_copy";
-    auto copy = [&](size_t bytes) {
+    m.method = pageable ? "Host clock incl. pageable staging" : "CUDA events";
+    m.method += peer >= 0 ? ", cudaMemcpyPeerAsync" : ", cudaMemcpyAsync";
+    m.method += ", payload once, 4 B host-synchronized latency";
+    auto enqueue = [&](size_t bytes) {
+        if (peer >= 0) CUDA_CHECK(cudaMemcpyPeerAsync(dst, peer, src, o.device, bytes));
+        else CUDA_CHECK(cudaMemcpyAsync(dst, src, bytes, kind));
+    };
+    auto sync_ns = [&](size_t bytes) {
         return host_ns([&] {
-            CUDA_CHECK(cudaMemcpyAsync(dst, src, bytes, kind));
+            enqueue(bytes);
             CUDA_CHECK(cudaStreamSynchronize(nullptr));
         });
     };
-    m.copy = sample(o, [&] { return m.bytes / copy(m.bytes); });
-    m.latency_ns = sample(o, [&] { return copy(4); });
-    // Validate the tail outside the timed region. The small latency copy
-    // only touches the first four bytes.
+    Timer timer;
+    m.copy = sample(o, [&] {
+        if (pageable) return m.bytes / sync_ns(m.bytes);
+        return m.bytes / (timer.ms([&] { enqueue(m.bytes); }) * 1e6);
+    });
+    m.latency_ns = sample(o, [&] { return sync_ns(4); });
     unsigned char tail;
     auto p = static_cast<const unsigned char*>(dst) + m.bytes - 1;
     if (kind == cudaMemcpyDeviceToHost) tail = *p;
     else CUDA_CHECK(cudaMemcpy(&tail, p, 1, cudaMemcpyDeviceToHost));
-    unsigned char want = kind == cudaMemcpyHostToDevice ? 0x35 :
-                         kind == cudaMemcpyDeviceToHost ? 0x2d : 0x1c;
+    const unsigned char want = kind == cudaMemcpyHostToDevice ? 0x35 :
+                               kind == cudaMemcpyDeviceToHost ? 0x2d : 0x1c;
     if (tail != want) throw std::runtime_error("copy verification failed");
 }
-const char* copy_method = "Host clock, cudaMemcpyAsync + stream sync, payload counted once, 4 B latency";
 
 void host_access(const Options& o, Memory& m) {
     m.latency_kind = "cpu_dependent_load";
@@ -260,7 +329,7 @@ void host_access(const Options& o, Memory& m) {
     });
 }
 
-void peer_access(const Report& r, Memory& m) {
+void peer_access(const Report& r, Memory& m, bool copy) {
     int src = r.device.index, dst = r.options.peer, access;
     CUDA_CHECK(cudaDeviceCanAccessPeer(&access, src, dst));
     if (!access) return unsupported(m, "no direct peer access");
@@ -283,7 +352,13 @@ void peer_access(const Report& r, Memory& m) {
     CUDA_CHECK(cudaSetDevice(dst));
     CUDA_CHECK(cudaMalloc(&peer.data, m.bytes));
     CUDA_CHECK(cudaSetDevice(src));
-    gpu_access(r, m, peer.data, Level::remote);
+    if (copy) {
+        Buffer local(m.bytes);
+        seed_device(local.p, m.bytes);
+        copy_test(r.options, m, peer.data, local.p, cudaMemcpyDeviceToDevice, false, dst);
+    } else {
+        gpu_access(r, m, peer.data, Level::remote);
+    }
 }
 
 } // namespace
@@ -293,13 +368,43 @@ void memory(Report& r, const Monitor& monitor) {
     const auto& d = r.device;
     size_t bytes = o.size_mib ? o.size_mib * MiB : std::max<size_t>(128 * MiB, 3 * d.l2_bytes);
     bytes = (bytes + 255) / 256 * 256;
+    test(r, monitor, "d2d", "GPU -> GPU local", "cudaMalloc", bytes, "cudaMemcpyAsync", [&](Memory& m) {
+        Buffer src(bytes), dst(bytes);
+        seed_device(src.p, bytes);
+        copy_test(o, m, dst.p, src.p, cudaMemcpyDeviceToDevice);
+        m.bandwidth_clock_mhz = monitor.snapshot().memory_mhz;
+    });
+    for (bool pin : {false, true}) {
+        for (bool h2d : {true, false}) {
+            test(r, monitor, pin ? (h2d ? "h2d_pinned" : "d2h_pinned") : (h2d ? "h2d_pageable" : "d2h_pageable"),
+                 h2d ? "Host -> GPU" : "GPU -> Host", pin ? "cudaHostAlloc" : "malloc", bytes,
+                 "cudaMemcpyAsync", [&](Memory& m) {
+                Host host(bytes, pin);
+                Buffer gpu(bytes);
+                std::memset(host.p, h2d ? 0x35 : 0x2d, bytes);
+                if (h2d) {
+                    copy_test(o, m, gpu.p, host.p, cudaMemcpyHostToDevice, !pin);
+                } else {
+                    CUDA_CHECK(cudaMemcpy(gpu.p, host.p, bytes, cudaMemcpyHostToDevice));
+                    std::memset(host.p, 0, bytes);
+                    copy_test(o, m, host.p, gpu.p, cudaMemcpyDeviceToHost, !pin);
+                }
+            });
+        }
+    }
+    if (o.peer >= 0)
+        test(r, monitor, "p2p_copy", "GPU -> GPU peer", "cudaMalloc", bytes, "cudaMemcpyPeerAsync",
+             [&](Memory& m) { peer_access(r, m, true); });
+    if (o.suite == "copy") return;
+
     test(r, monitor, "l1", "GPU L1 target", "cudaMalloc", l1_bytes,
          "CUDA events, ld.global.ca.v4.u32, 64 passes/block, 16384 dependent loads/sample, 128 B stride",
          [&](Memory& m) {
         Buffer buf(m.bytes);
         gpu_access(r, m, buf.p, Level::l1);
     });
-    test(r, monitor, "l2", "GPU L2 target", "cudaMalloc", d.l2_bytes / 2 / 256 * 256, load_method, [&](Memory& m) {
+    test(r, monitor, "l2", "GPU L2 target", "cudaMalloc", d.l2_bytes / 2 / 256 * 256,
+         "CUDA events, ld.global.cg.v4.u32, re-primed L2, dependent 64-bit loads", [&](Memory& m) {
         if (m.bytes < 256) return unsupported(m, "L2 size unavailable");
         Buffer buf(m.bytes);
         gpu_access(r, m, buf.p, Level::l2);
@@ -309,31 +414,6 @@ void memory(Report& r, const Monitor& monitor) {
         Buffer buf(bytes);
         gpu_access(r, m, buf.p, Level::stream, &monitor);
     });
-    test(r, monitor, "d2d", "GPU -> GPU local", "cudaMalloc", bytes, copy_method, [&](Memory& m) {
-        Buffer src(bytes), dst(bytes);
-        CUDA_CHECK(cudaMemset(src.p, 0x1c, bytes));
-        CUDA_CHECK(cudaDeviceSynchronize());
-        copy_test(o, m, dst.p, src.p, cudaMemcpyDeviceToDevice);
-        m.bandwidth_clock_mhz = monitor.snapshot().memory_mhz;
-    });
-    test(r, monitor, "host", "Host RAM / CPU", "malloc", bytes,
-         "Host clock, one CPU thread, uint64 sum / memset / memcpy, 16384 dependent loads/sample, 128 B stride",
-         [&](Memory& m) { host_access(o, m); });
-    for (bool pin : {false, true}) {
-        for (bool h2d : {true, false}) {
-            test(r, monitor, pin ? (h2d ? "h2d_pinned" : "d2h_pinned") : (h2d ? "h2d_pageable" : "d2h_pageable"),
-                 h2d ? "Host -> GPU" : "GPU -> Host", pin ? "cudaHostAlloc" : "malloc", bytes,
-                 copy_method, [&](Memory& m) {
-                Host host(bytes, pin);
-                Buffer gpu(bytes);
-                std::memset(host.p, 0x35, bytes);
-                CUDA_CHECK(cudaMemset(gpu.p, 0x2d, bytes));
-                CUDA_CHECK(cudaDeviceSynchronize());
-                if (h2d) copy_test(o, m, gpu.p, host.p, cudaMemcpyHostToDevice);
-                else copy_test(o, m, host.p, gpu.p, cudaMemcpyDeviceToHost);
-            });
-        }
-    }
     test(r, monitor, "mapped", "GPU / mapped host", "cudaHostAlloc", bytes, load_method, [&](Memory& m) {
         Host host(bytes, true);
         std::memset(host.p, 0x35, bytes);
@@ -350,7 +430,10 @@ void memory(Report& r, const Monitor& monitor) {
     });
     if (o.peer >= 0)
         test(r, monitor, "p2p", "P2P GPU " + std::to_string(d.index) + " -> " + std::to_string(o.peer),
-             "cudaMalloc", bytes, load_method, [&](Memory& m) { peer_access(r, m); });
+             "cudaMalloc", bytes, load_method, [&](Memory& m) { peer_access(r, m, false); });
+    test(r, monitor, "host", "Host RAM / CPU", "malloc", bytes,
+         "Host clock, one CPU thread, uint64 sum / memset / memcpy, 16384 dependent loads/sample, 128 B stride",
+         [&](Memory& m) { host_access(o, m); });
     allocation(r, monitor);
 }
 } // namespace tb::cuda

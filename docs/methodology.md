@@ -9,13 +9,14 @@ to the process, which can differ from the board's physical count.
 
 ```bash
 ./build/tensor-bench --suite compute --duration 60 --numa strict --json > report.json
+./build/tensor-bench --suite copy --size-mib 512
 ./build/tensor-bench --suite memory --device 0 --peer 1 --numa strict
 ```
 
-The second command requires two GPUs. Swap the device and peer to test
+The last command requires two GPUs. Swap the device and peer to test
 the reverse direction. The selected GPU executes the kernel.
 
-- The default compute budget is 60 seconds of CUDA event time, split
+- The default compute budget is 60 seconds of in-kernel loop time, split
   equally across supported paths. Each path gets at least seven samples.
   The last sample runs to completion.
 - `--samples N` alone selects a fixed count. With an explicit `--duration`,
@@ -35,7 +36,9 @@ Vector operations run per thread. Tensor operations use warp-level
 [`mma.sync`](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#warp-level-matrix-instructions-mma).
 Each kernel checks arithmetic on a single warp before timing. The inner
 loop uses eight independent vector chains or four matrix chains, unrolled
-eight times. A pilot run targets roughly 4 ms per sample.
+eight times. [One PTX block per path](../src/cuda/ops.cuh) specifies the
+operands, accumulator order, countdown, and branch. Positive and negative
+inputs each run for four rounds. A pilot run targets roughly 4 ms per sample.
 
 Each dense multiply-add counts as two operations. A warp MMA counts
 `2 * M * N * K` operations. A vector `dp4a` counts eight per thread.
@@ -54,11 +57,42 @@ depends on memory traffic, data layout, and scheduling.
 | Ginst/s | Billions of explicit inner-loop warp PTX instructions per second |
 | I/SM/cyc | Mean inner-loop warp instructions per SM per measured cycle |
 
-One thread per block reads [clock64 and globaltimer](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#special-registers-globaltimer)
-around the loop. Each sample uses `1000 * sum(cycle deltas) / sum(ns deltas)`.
-CUDA events include the final stores and exclude copying the timing buffer
-to the host. Missing clocks or unknown coefficients leave Theory and Eff.
-blank. A missing reference clock only affects the clock comparison.
+Each block loads its operands once, synchronizes, reads
+[clock64 and globaltimer](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#special-registers-globaltimer),
+runs the arithmetic loop, synchronizes, then records its end time.
+Only validation launches store every accumulator. Timed launches write one
+timestamp record per block. The grid is capped at the estimated resident
+block count. Block scheduling and synchronization can still affect timing.
+
+`elapsed_ms` spans the earliest block start through the last block finish
+on the common global timer. The SM frequency estimate uses
+`1000 * sum(cycle deltas) / sum(ns deltas)`. For comparison, the
+`kernel_elapsed_ms` CUDA events cover the entire launch, including operand
+setup and timestamp stores. Both exclude the host copy of the timestamps.
+Unknown coefficients leave Theory and Eff. blank.
+
+When comparing with 0.2.0, use `kernel_elapsed_ms` for the previous
+whole-launch timing convention. Starting in 0.2.1, compute scores use
+`elapsed_ms` for the arithmetic interval. For a like-for-like comparison,
+average `operations_per_sample / kernel_elapsed_ms / 1e9` over the samples.
+
+### Checking generated code
+
+The default build runs [the SASS audit](../tools/sass.py) when Python 3,
+`cuobjdump`, and `cu++filt` are available. It rejects memory instructions
+and constant operands between timer reads, missing loop branches, or counts
+other than 64 vector operations or 32 warp MMAs per loop. It also checks
+the explicit truncations in emulated MACs. If extra instructions exceed
+half the number of MAC instructions, the build and `--details` flag the
+loop for review. This can include assembler scheduling padding. The machine-code
+test also checks the widths and counts of the load/store kernels. Run
+`./make.sh test` after changing the CUDA toolkit or architecture targets.
+
+PTX still passes through NVIDIA's assembler. Register assignment and
+scheduling can vary by toolchain. The check covers compiled device images.
+The program reports incomplete coverage if it cannot match an image or
+if the build omitted the audit (`-DTB_SASS=OFF`). A driver JIT compilation
+can produce different machine code.
 
 For example, 170 SMs at 2800 MHz and 512 operations per SM per cycle
 give 243.712 TFLOP/s. At 241.47 TFLOP/s, efficiency is 99.1%. A 2400 MHz
@@ -142,6 +176,17 @@ Bandwidth uses decimal GB/s. The default streaming set is the larger of
 128 MiB and three times the L2 capacity. Some tests allocate two buffers.
 Use `--size-mib` to control the working set.
 
+- `--suite copy` uses CUDA transfers for local device copies, pinned and
+  pageable host transfers, and optional direct peer copies. It launches
+  no benchmark SM kernels. The driver selects the transfer mechanism.
+  The `engine` field identifies the API or kernel path used by the benchmark.
+  CUDA events time pinned, device, and peer bandwidth. Host timing includes
+  pageable staging. Four-byte copy latency always includes host synchronization.
+- SM tests use [PTX memory loops](../src/cuda/memory.cu). Streaming reads use
+  volatile 128-bit loads without a sum or sink store. Streaming writes reuse
+  a per-thread pattern. Cache tests keep ordinary loads live with two XOR
+  instructions per vector and a final checksum store. These tests depend on
+  SM issue bandwidth and clock speed.
 - L1 and L2 are cache targets. L1 repeatedly reads 16 KiB per block.
   L2 uses about half the cache and is primed before the latency test.
   Read bandwidth counts requested bytes. Hardware counters would be
@@ -150,7 +195,8 @@ Use `--size-mib` to control the working set.
   mapped pinned host buffers, and host allocations with shared page tables
   where available. Peer tests require direct access to the other GPU.
 - Load latency measures 16,384 dependent loads along a randomized cycle
-  with a 128-byte stride. Copy latency measures a synchronized four-byte
+  with a 128-byte stride. Each GPU load returns the next 64-bit address.
+  Copy latency measures a synchronized four-byte
   transfer, including API overhead. Compare rows with the same `latency_kind`.
 - Copies count payload once. Device-to-device copy theory halves the
   [memory bandwidth estimate](https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/#theoretical-bandwidth)

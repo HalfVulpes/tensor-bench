@@ -11,7 +11,7 @@ Usage: tensor-bench [options]
 
   --device N           CUDA visible device index (default 0)
   --peer N             Also measure direct access to GPU N from the selected GPU
-  --suite NAME         all, compute, memory or info (device only)
+  --suite NAME         all, compute, memory, copy (no benchmark SM kernels), or info
   --numa MODE          auto, strict or off (default auto)
   --size-mib N         Streaming working set, 1..4096 MiB (default auto)
   --warmup N           Discard 0..100 warm-up runs (default 3)
@@ -60,8 +60,9 @@ Options parse(int argc, char** argv) {
     if (quick && !warmup) o.warmup = 1;
     if (quick && !samples) o.samples = 3;
     if (!duration && (quick || samples)) o.duration_s = 0;
-    if (o.suite != "compute" && o.suite != "memory" && o.suite != "all" && o.suite != "info")
-        throw std::invalid_argument("--suite expects all, compute, memory or info");
+    if (o.suite != "compute" && o.suite != "memory" && o.suite != "copy" &&
+        o.suite != "all" && o.suite != "info")
+        throw std::invalid_argument("--suite expects all, compute, memory, copy or info");
     if (o.numa != "auto" && o.numa != "strict" && o.numa != "off")
         throw std::invalid_argument("--numa expects auto, strict or off");
     if (o.peer == o.device) throw std::invalid_argument("--peer must differ from --device");
