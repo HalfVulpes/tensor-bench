@@ -1,0 +1,28 @@
+# Out-of-tree builds and local CMake settings
+/build*/
+/cmake-build-*/
+/dist/
+/CMakeUserPresets.json
+/compile_commands.json
+
+# Benchmark output and profiler captures
+/report*.json
+/reports/
+/results/
+*.ncu-rep
+*.nsys-rep
+
+# Local configuration and credentials
+/.agents/
+/.aws/
+/.codex/
+.env
+.env.*
+!.env.example
+/.venv/
+/.idea/
+/.vscode/
+.DS_Store
+*.swp
+__pycache__/
+*.py[cod]

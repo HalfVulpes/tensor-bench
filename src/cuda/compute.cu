@@ -1,0 +1,296 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "common.cuh"
+#include "ops.cuh"
+#include "rates.hpp"
+#include <cstring>
+#include <type_traits>
+#include <string_view>
+
+namespace tb::cuda {
+#ifdef TB_SASS
+const char* sass(std::string_view sm, std::string_view op);
+#endif
+namespace {
+using namespace ops;
+
+enum Target { base, turing, ampere, int4, fp64mma, fp8mma, blackwell12 };
+constexpr int unroll = 8;
+constexpr int threads = 128;
+
+// Check the actual selected image as well as the GPU. The forward-compatible
+// PTX image, for example, cannot use architecture-specific Blackwell ops.
+__global__ void image_info(int* info) {
+#ifdef __CUDA_ARCH__
+    info[0] = __CUDA_ARCH__ / 10;
+    info[1] = TB_MMA_12X;
+#endif
+}
+__host__ __device__ constexpr bool compiled(Target target, int sm, bool sm12a) {
+    switch (target) {
+        case base: return sm >= 75;
+        case turing: return sm == 75;
+        case ampere: return sm >= 80;
+        case int4: return sm >= 80 && sm < 90;
+        case fp64mma: return sm == 80 || sm == 90 || sm == 100 || sm == 103;
+        case fp8mma: return sm == 89 || sm == 120 || sm == 121;
+        case blackwell12: return sm12a;
+    }
+    return false;
+}
+const char* requirement(Target t) {
+    switch (t) {
+        case base: return "requires SM 75+";
+        case turing: return "requires SM 75 image";
+        case ampere: return "requires SM 80+";
+        case int4: return "INT4 MMA path enabled for SM 80-89";
+        case fp64mma: return "FP64 MMA path enabled for SM 80/90/100/103";
+        case fp8mma: return "native FP8 warp MMA path enabled for SM 89/120/121";
+        case blackwell12: return "requires sm_120a or sm_121a image";
+    }
+    return "";
+}
+
+template<class Op> constexpr int chains = Op::tensor ? 4 : 8;
+template<class Op> struct Inputs {
+    using T = typename Op::Scalar;
+    T positive[chains<Op>], alternate[chains<Op>], multiplier;
+};
+
+// Take both timestamps on the same thread. Subtract within a block, since
+// clock64 offsets need not agree across SMs. Only one lane writes a record.
+struct TickSpan { unsigned long long cycles, ns; };
+__device__ __forceinline__ TickSpan timestamp() {
+    TickSpan t;
+    asm volatile("mov.u64 %0, %%clock64; mov.u64 %1, %%globaltimer;"
+                 : "=l"(t.cycles), "=l"(t.ns) :: "memory");
+    return t;
+}
+template<class Op, Target target>
+__global__ void throughput(typename Op::Scalar* out, Inputs<Op> in, int iterations, TickSpan* spans) {
+#ifdef __CUDA_ARCH__
+    if constexpr (compiled(target, __CUDA_ARCH__ / 10, TB_MMA_12X)) {
+        typename Op::Scalar c[chains<Op>][Op::regs]{};
+        auto begin = timestamp();
+        #pragma unroll 1
+        for (int i = 0; i < iterations; ++i) {
+            #pragma unroll
+            for (int j = 0; j < unroll; ++j) {
+                #pragma unroll
+                for (int k = 0; k < chains<Op>; ++k) {
+                    auto a = (j & 1) ? in.alternate[k] : in.positive[k];
+                    Op::step(c[k], a, in.multiplier);
+                }
+            }
+        }
+        auto end = timestamp();
+        if (threadIdx.x == 0)
+            spans[blockIdx.x] = {end.cycles - begin.cycles, end.ns - begin.ns};
+        // Consume every accumulator. Separate planes keep stores coalesced.
+        int tid = blockIdx.x * blockDim.x + threadIdx.x;
+        int stride = gridDim.x * blockDim.x;
+        #pragma unroll
+        for (int k = 0; k < chains<Op>; ++k) {
+            #pragma unroll
+            for (int j = 0; j < Op::regs; ++j)
+                out[tid + (k * Op::regs + j) * stride] = c[k][j];
+        }
+    }
+#endif
+}
+
+// All reference results are small powers of two, exactly representable in
+// both packed lanes. Test one warp with +1 * +1 before allowing a score.
+template<class T> T expected(const std::string& acc, unsigned n) {
+    if constexpr (std::is_same_v<T, double>) return n;
+    if (acc == "FP16" || acc == "BF16") {
+        Word biased = (acc == "FP16" ? 15 : 127) + unsigned(std::log2(n));
+        return (biased << (acc == "FP16" ? 10 : 7)) * 0x10001u;
+    }
+    if (acc == "FP32") {
+        float f = float(n);
+        Word w;
+        std::memcpy(&w, &f, sizeof f);
+        return w;
+    }
+    return n;
+}
+
+struct Runner {
+    Report& report;
+    const Monitor& monitor;
+    int arch[2]{};
+    bool counting = true;
+    int supported = 0;
+    double target_ms = 0;
+    Buffer output;
+    Buffer spans;
+    std::vector<TickSpan> host_spans;
+    Timer timer;
+    Runner(Report& r, const Monitor& telemetry)
+        : report(r), monitor(telemetry), output(size_t(r.device.multiprocessors) * 8 * threads * 64),
+          spans(r.device.multiprocessors * 8 * sizeof(TickSpan)),
+          host_spans(r.device.multiprocessors * 8) {
+        image_info<<<1, 1>>>(output.as<int>());
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaMemcpy(arch, output.p, sizeof arch, cudaMemcpyDeviceToHost));
+    }
+
+    double clock_mhz() {
+        CUDA_CHECK(cudaMemcpy(host_spans.data(), spans.p, host_spans.size() * sizeof(TickSpan),
+                              cudaMemcpyDeviceToHost));
+        double cycles = 0, ns = 0;
+        for (auto t : host_spans) {
+            if (!t.cycles || !t.ns) return 0;
+            cycles += t.cycles;
+            ns += t.ns;
+        }
+        return cycles * 1000 / ns;
+    }
+
+    template<class Op, Target target = base>
+    void test(const char* input, const char* acc, typename Op::Scalar one,
+              typename Op::Scalar minus, const char* implementation = "native") {
+        using T = typename Op::Scalar;
+        const int sm = report.device.sm;
+        const bool available = compiled(target, arch[0], arch[1]) &&
+                               compiled(target, sm, sm == 120 || sm == 121);
+        if (counting) {
+            if (available) ++supported;
+            return;
+        }
+        Compute row;
+        row.unit = Op::tensor ? "tensor" : "vector";
+        row.input = input;
+        row.accumulator = acc;
+        row.instruction = Op::instruction;
+        row.kernel = Op::name;
+        row.image = std::to_string(arch[0]) + (arch[1] ? "a" : "");
+        row.implementation = implementation;
+        if (!available) {
+            row.status = "unsupported";
+            row.reason = requirement(target);
+        } else try {
+#ifdef TB_SASS
+            if (arch[0] == report.device.sm)
+                row.build_sass = sass(row.image, row.kernel);
+#endif
+            Inputs<Op> in;
+            in.multiplier = one;
+            for (int k = 0; k < chains<Op>; ++k)
+                in.positive[k] = in.alternate[k] = one;
+            auto verify = [&](T want) {
+                throughput<Op, target><<<1, 32>>>(output.as<T>(), in, 1, spans.as<TickSpan>());
+                CUDA_CHECK(cudaGetLastError());
+                T got[32 * chains<Op> * Op::regs];
+                CUDA_CHECK(cudaMemcpy(got, output.p, sizeof got, cudaMemcpyDeviceToHost));
+                for (T value : got)
+                    if (value != want) throw std::runtime_error("MAC check failed: got " +
+                        std::to_string(value) + ", expected " + std::to_string(want));
+            };
+            verify(expected<T>(acc, unroll * Op::dot));
+            // Exercise wraparound instead of giving the two emulated input
+            // widths identical data. Check sign extension on a real overflow.
+            if constexpr (std::is_same_v<Op, Narrow<8>> || std::is_same_v<Op, Narrow<16>>) {
+                const Word x = row.input == "INT8" ? 127u : 32767u;
+                in.multiplier = x;
+                for (int k = 0; k < chains<Op>; ++k)
+                    in.positive[k] = in.alternate[k] = x;
+                Word mask = row.accumulator == "INT8" ? 255u : 65535u;
+                Word wrapped = (unroll * x * x) & mask;
+                if (wrapped > mask / 2) wrapped |= ~mask;
+                verify(wrapped);
+                minus = 0u - x;
+            }
+            // Alternating signs avoids floating point accumulator stagnation.
+            for (auto& a : in.alternate) a = minus;
+            verify(T(0));
+            row.blocks = report.device.multiprocessors * 8;
+            row.threads = threads;
+            row.chains = chains<Op>;
+            row.unroll = unroll;
+            row.ops_per_thread_step = Op::operations;
+            row.instructions_per_step = Op::instructions;
+            auto run = [&](int iters) {
+                return timer.ms([&] {
+                    throughput<Op, target><<<row.blocks, threads>>>(output.as<T>(), in, iters, spans.as<TickSpan>());
+                });
+            };
+            run(8);
+            double pilot = run(64);
+            // Aim for millisecond-scale samples even on low-rate FP64 paths.
+            row.iterations = int(std::clamp(64.0 * 4.0 / std::max(0.001, pilot), 8.0, 65536.0));
+            row.operations = uint64_t(row.blocks) * threads * row.iterations *
+                             unroll * row.chains * Op::operations;
+            for (int i = 0; i < report.options.warmup; ++i) run(row.iterations);
+            double measured_ms = 0;
+            while (measured_ms < target_ms || row.elapsed_ms.samples.size() < size_t(report.options.samples)) {
+                double ms = run(row.iterations);
+                row.elapsed_ms.add(ms);
+                measured_ms += ms;
+                // The host copy is outside the start/stop CUDA events.
+                double mhz = clock_mhz();
+                if (mhz > 0) row.sm_clock_mhz.add(mhz);
+            }
+            row.clocks = monitor.snapshot();
+            compute_rates(report.device, row);
+        } catch (const std::exception& e) {
+            row.status = "error";
+            row.reason = e.what();
+        }
+        report.compute.push_back(std::move(row));
+    }
+};
+void visit_tests(Runner& r) {
+    r.test<Narrow<8>>("INT8", "INT8", 1, ~0u, "emulated");
+    r.test<Narrow<16>>("INT8", "INT16", 1, ~0u, "emulated");
+    r.test<I8Dot>("INT8", "INT32", 0x01010101, ~0u);
+    r.test<Narrow<16>>("INT16", "INT16", 1, ~0u, "emulated");
+    r.test<I16>("INT16", "INT32", 1, ~0u, "widening");
+    r.test<I32>("INT32", "INT32", 1, ~0u);
+    r.test<F16>("FP16", "FP16", 0x3c003c00, 0xbc00bc00);
+    r.test<BF16, ampere>("BF16", "BF16", 0x3f803f80, 0xbf80bf80);
+    r.test<F32>("FP32", "FP32", 0x3f800000, 0xbf800000);
+    r.test<F64>("FP64", "FP64", 1., -1.);
+
+    if (r.report.device.sm == 75) {
+        r.test<TuringI4, turing>("INT4", "INT32", 0x11111111, ~0u);
+        r.test<TuringI8, turing>("INT8", "INT32", 0x01010101, ~0u);
+        r.test<TuringF16Low, turing>("FP16", "FP16", 0x3c003c00, 0xbc00bc00);
+        r.test<TuringF16, turing>("FP16", "FP32", 0x3c003c00, 0xbc00bc00);
+    } else {
+        r.test<MI4, int4>("INT4", "INT32", 0x11111111, ~0u);
+        r.test<MI8, ampere>("INT8", "INT32", 0x01010101, ~0u);
+        r.test<MF16, ampere>("FP16", "FP32", 0x3c003c00, 0xbc00bc00);
+        r.test<MF16Low, ampere>("FP16", "FP16", 0x3c003c00, 0xbc00bc00);
+    }
+    r.test<MBF16, ampere>("BF16", "FP32", 0x3f803f80, 0xbf80bf80);
+    r.test<MTF32, ampere>("TF32", "FP32", 0x3f800000, 0xbf800000);
+    r.test<MF64, fp64mma>("FP64", "FP64", 1., -1.);
+    r.test<ME4, fp8mma>("FP8.E4M3", "FP32", 0x38383838, 0xb8b8b8b8);
+    r.test<ME4Low, fp8mma>("FP8.E4M3", "FP16", 0x38383838, 0xb8b8b8b8);
+    r.test<ME5, fp8mma>("FP8.E5M2", "FP32", 0x3c3c3c3c, 0xbcbcbcbc);
+    r.test<ME5Low, fp8mma>("FP8.E5M2", "FP16", 0x3c3c3c3c, 0xbcbcbcbc);
+    r.test<ME3, blackwell12>("FP6.E3M2", "FP32", 0x0c0c0c0c, 0x2c2c2c2c);
+    r.test<ME3Low, blackwell12>("FP6.E3M2", "FP16", 0x0c0c0c0c, 0x2c2c2c2c);
+    r.test<ME23, blackwell12>("FP6.E2M3", "FP32", 0x08080808, 0x28282828);
+    r.test<ME23Low, blackwell12>("FP6.E2M3", "FP16", 0x08080808, 0x28282828);
+    r.test<ME2, blackwell12>("FP4.E2M1", "FP32", 0x08080808, 0x28282828);
+    r.test<ME2Low, blackwell12>("FP4.E2M1", "FP16", 0x08080808, 0x28282828);
+    r.test<MX8E4, blackwell12>("MXFP8.E4M3", "FP32", 0x38383838, 0xb8b8b8b8);
+    r.test<MX8E5, blackwell12>("MXFP8.E5M2", "FP32", 0x3c3c3c3c, 0xbcbcbcbc);
+    r.test<MX6E3, blackwell12>("MXFP6.E3M2", "FP32", 0x0c0c0c0c, 0x2c2c2c2c);
+    r.test<MX6E2, blackwell12>("MXFP6.E2M3", "FP32", 0x08080808, 0x28282828);
+    r.test<MX4, blackwell12>("MXFP4", "FP32", 0x22222222, 0xaaaaaaaa);
+    r.test<NV4, blackwell12>("NVFP4", "FP32", 0x22222222, 0xaaaaaaaa);
+}
+} // namespace
+
+void compute(Report& report, const Monitor& monitor) {
+    Runner r(report, monitor);
+    // Use the identical device/image checks for planning and execution.
+    visit_tests(r);
+    if (r.supported) r.target_ms = 1000.0 * report.options.duration_s / r.supported;
+    r.counting = false;
+    visit_tests(r);
+}
+} // namespace tb::cuda
