@@ -9,13 +9,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from sass import INSTRUCTION, audit, scan
 
 
-def sample(extra="", count=32):
+def sample(extra="", count=32, op="HMMA.16816.F32 R8, R12, R16, R8"):
     body = ["CS2R R0, SR_GLOBALTIMERLO", "MOV R1, RZ"]
-    body += ["HMMA.16816.F32 R8, R12, R16, R8"] * count
+    body += [op] * count
     if extra:
         body.append(extra)
     body += ["@P0 BRA 0x20", "CS2R R0, SR_GLOBALTIMERLO", "STG.E [R0], R1"]
-    return "\n".join(f"/*{i * 16:04x}*/  {op} ;" for i, op in enumerate(body))
+    return "\n".join(f"/*{i * 16:04x}*/  {inst} ;" for i, inst in enumerate(body))
 
 
 def test_audit():
@@ -31,6 +31,49 @@ def test_audit():
             continue
         raise AssertionError(f"missed memory reference or instruction count error: {extra}")
 
+    # Maxwell/Pascal dual-issue '{', globaltimer carry-retry loop, XMAD+BFE, and epilogue BAR.SYNC + MEMBAR.CTA.
+    pascal_narrow = "\n".join([
+        "/*0000*/      {   CS2R R2, SR_GLOBALTIMERHI;     }",
+        "/*0008*/          CS2R R4, SR_GLOBALTIMERLO;",
+        "/*0010*/          CS2R R3, SR_GLOBALTIMERHI;",
+        "/*0018*/          ISETP.NE.U32.AND P0, PT, R2, R3, PT;",
+        "/*0020*/          ISETP.GE.U32.AND P1, PT, R4, c[0x0][0x10c], PT;",
+        "/*0028*/     @P0  BRA 0x0;",
+        "/*0030*/          MOV R0, RZ;",
+        "/*0038*/      {   XMAD R0, R2, R3, R0;     ",
+        "/*0040*/          XMAD.PSL.CBCC R0, R2, R3, R0;    }",
+    ] + [
+        f"/*{0x48 + i * 16:04x}*/  {'XMAD R0, R2, R3, R0;' if i < 63 else 'XMAD R0, R2, R3, R0;'}\n"
+        f"/*{0x50 + i * 16:04x}*/  XMAD.PSL.CBCC R0, R2, R3, R0;"
+        for i in range(63)
+    ] + [
+        f"/*{0x438 + i * 8:04x}*/  BFE R0, R0, 0x800;"
+        for i in range(64)
+    ] + [
+        "/*0638*/     @P0  BRA 0x38;",
+        "/*0640*/          BAR.SYNC 0x0;",
+        "/*0648*/          MEMBAR.CTA;",
+        "/*0650*/          CS2R R4, SR_CLOCKHI;",
+        "/*0658*/          CS2R R6, SR_CLOCKLO;",
+        "/*0660*/          CS2R R7, SR_CLOCKHI;",
+        "/*0668*/          ISETP.GE.U32.AND P0, PT, R3, c[0x0][0x10c], PT;",
+        "/*0670*/     @!P0 BRA 0x650;",
+        "/*0678*/          CS2R R2, SR_GLOBALTIMERHI;",
+        "/*0680*/          STG.E [R4], R0;",
+    ])
+    sass_narrow = audit("Narrow8", pascal_narrow)
+    assert "XMAD" in sass_narrow and "BFE" in sass_narrow, sass_narrow
+
+    try:
+        audit("MF16", sample("MEMBAR.CTA", 32))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("missed MEMBAR.CTA inside timed loop")
+
+    assert audit("VoltaF16", sample(count=64, op="HMMA.884.F32.F32.STEP0 R8, R2, R4, R8")) == "HMMA.884.F32.F32.STEP0"
+    assert audit("VoltaI8", sample(count=64, op="IMMA.8816.S8.S8 R8, R2, R4, R8")) == "IMMA.8816.S8.S8"
+
 
 def check_binary(path, cuobjdump, demangle):
     raw = subprocess.check_output([cuobjdump, "--dump-sass", path])
@@ -39,9 +82,21 @@ def check_binary(path, cuobjdump, demangle):
     archs = {arch for arch, _, _ in compute}
     assert archs
     for arch in archs:
+        sm = int(arch.rstrip("a"))
         names = {op for a, op, _ in compute if a == arch}
-        assert {"F16", "F32", "F64", "I8Dot", "I32", "I16", "Narrow8", "Narrow16"} <= names
-        required = {"TuringF16", "TuringI8"} if arch == "75" else {"MF16", "MBF16", "MI8"}
+        required = {"F32", "F64", "I32", "I16", "Narrow8", "Narrow16"}
+        if sm >= 53:
+            required.add("F16")
+        if sm == 61 or sm >= 70:
+            required.add("I8Dot")
+        if arch == "70":
+            required |= {"VoltaF16", "VoltaF16Low"}
+        elif arch == "72":
+            required |= {"VoltaF16", "VoltaF16Low", "VoltaI8"}
+        elif arch == "75":
+            required |= {"TuringF16", "TuringI8"}
+        elif sm >= 80:
+            required |= {"MF16", "MBF16", "MI8"}
         assert required <= names, (arch, required - names)
     seen = {arch: [] for arch in archs}
     for section in re.split(r"(?m)^arch = sm_", listing)[1:]:

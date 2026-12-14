@@ -56,8 +56,10 @@ Tensor   INT8        INT32      2827     +360MHz(+14.6%)    967.64    984.35    
 
 ## Build and run
 
-Use CMake 3.22+, a C++17 compiler, CUDA Toolkit 12.8+ with NVCC, a compatible
-driver, and a GPU with compute capability 7.5 or newer.
+Use CMake 3.22+, a C++17 compiler, CUDA Toolkit 12.0+ with NVCC (CUDA 12.0–12.9
+to build native SM 5.0–7.2 kernels; CUDA 12.8+ for Blackwell; CUDA 13.0+ targets SM 7.5+),
+a compatible driver, and a GPU with compute capability 5.0 or newer (vector-only on
+GPUs without Tensor Cores; Volta SM 7.0/7.2 uses `m8n8k4` Tensor Cores).
 
 ```bash
 git clone https://github.com/HalfVulpes/tensor-bench.git

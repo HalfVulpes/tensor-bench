@@ -114,19 +114,28 @@ void test_rates() {
 }
 
 void test_architectures() {
-    for (auto sm : {60, 61, 62, 70, 72, 75, 80, 86, 87, 89, 90, 100, 101, 103, 107, 110, 120, 121}) {
+    for (auto sm : {50, 52, 53, 60, 61, 62, 70, 72, 75, 80, 86, 87, 89, 90, 100, 101, 103, 107, 110, 120, 121}) {
         auto d = device(sm);
         auto fp32 = synthetic(d, "FP32", 2, "FP32", "F32");
         REQUIRE(!d.architecture.empty() && d.cuda_cores > 0);
         REQUIRE(fp32.peak_ops_per_sm_cycle * d.multiprocessors == d.cuda_cores * 2);
     }
+    REQUIRE(device(50).tensor_cores == 0 && device(50).tensor_profile == "none");
+    REQUIRE(synthetic(device(53), "FP16", 4, "FP16", "F16").peak_ops_per_sm_cycle == 512);
     REQUIRE(device(60).tensor_cores == 0);
-    REQUIRE(synthetic(device(61), "FP16", 4, "FP16", "F16").peak_ops_per_sm_cycle == 4);
+    auto p600 = device(61, "Quadro P600");
+    REQUIRE(p600.tensor_cores == 0 && p600.tensor_profile == "none");
+    REQUIRE(synthetic(p600, "FP16", 4, "FP16", "F16").peak_ops_per_sm_cycle == 4);
     REQUIRE(synthetic(device(62), "FP16", 4, "FP16", "F16").peak_ops_per_sm_cycle == 512);
-    REQUIRE(synthetic(device(70), "FP16", 128).peak_ops_per_sm_cycle == 1024);
+    auto v100 = device(70, "Tesla V100-SXM2-16GB");
+    REQUIRE(v100.tensor_profile == "datacenter");
+    REQUIRE(synthetic(v100, "FP16", 64, "FP32").peak_ops_per_sm_cycle == 1024);
+    REQUIRE(synthetic(v100, "FP16", 64, "FP16").peak_ops_per_sm_cycle == 1024);
     REQUIRE(synthetic(device(72), "INT8", 256, "INT32").peak_ops_per_sm_cycle == 2048);
     REQUIRE(synthetic(device(75, "Tesla T4"), "BF16", 128).theoretical.samples.empty());
     REQUIRE(synthetic(device(75, "GeForce GTX 1660"), "FP16", 128).theoretical.samples.empty());
+    auto t2000 = device(75, "NVIDIA T2000");
+    REQUIRE(t2000.tensor_cores == 0 && t2000.tensor_profile == "none");
     REQUIRE(synthetic(device(80), "BF16", 128).peak_ops_per_sm_cycle == 2048);
     REQUIRE(synthetic(device(87), "INT8", 256, "INT32").peak_ops_per_sm_cycle == 4096);
     REQUIRE(synthetic(device(90), "FP64", 16, "FP64").peak_ops_per_sm_cycle == 256);
@@ -186,6 +195,13 @@ void test_rm_replies() {
     REQUIRE(missing_json.str().find("\"throttle_ctrl\":null") != std::string::npos);
     REQUIRE(missing_json.str().find("\"imla0\":null") != std::string::npos);
     REQUIRE(missing_plain.str().find("Throttle") == std::string::npos);
+
+    Report pre_turing;
+    pre_turing.device = device(61, "Quadro P600");
+    std::ostringstream pre_plain;
+    print_table(pre_plain, pre_turing, false);
+    REQUIRE(pre_plain.str().find("n/a (SM < 75)") != std::string::npos);
+    REQUIRE(pre_plain.str().find("FMLA16=?") == std::string::npos);
 }
 
 void require_rate(const Compute& row, int maximum, int divisor, const char* source) {

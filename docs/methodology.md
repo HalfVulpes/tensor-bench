@@ -190,7 +190,8 @@ limits from instruction costs and competing workloads.
 
 The table holds dense operations per SM per cycle for vector (`v_`) and
 tensor (`t_`) paths. A zero coefficient means unavailable. Historical rows
-provide context. The kernels require SM 7.5 or newer. The table combines
+provide context. The kernels require SM 5.0 or newer (vector-only on GPUs without
+Tensor Cores; Volta SM 7.0/7.2 uses `m8n8k4` FP16 MMA and SM 7.2 `wmma` INT8). The table combines
 documented rates and estimates from dense product specifications.
 
 - [CUDA arithmetic throughput](https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/#throughput-of-native-arithmetic-instructions),

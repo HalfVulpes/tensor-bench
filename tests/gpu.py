@@ -57,9 +57,25 @@ duration = settings["compute_duration_s"]
 assert math.isclose(settings["compute_timed_s"],
                     sum(sum(row["elapsed_ms"]["samples"]) for row in active) / 1000)
 if settings["suite"] in ("compute", "all"):
-    for unit, instruction in (("vector", "dp4a."), ("tensor", "mma.")):
-        row = compute[unit, "INT8", "INT32"]
-        assert row["status"] == "ok" and row["instruction"].startswith(instruction)
+    assert compute["vector", "FP32", "FP32"]["status"] == "ok"
+    if device["sm"] == 61 or device["sm"] >= 70:
+        row = compute["vector", "INT8", "INT32"]
+        assert row["status"] == "ok" and row["instruction"].startswith("dp4a.")
+    if device["tensor_profile"] == "none":
+        assert all(row["status"] == "unsupported" for row in compute.values() if row["unit"] == "tensor")
+    elif device["sm"] == 70:
+        for acc in ("FP32", "FP16"):
+            row = compute["tensor", "FP16", acc]
+            assert row["status"] == "ok" and row["instruction"].startswith("mma.")
+        assert compute["tensor", "INT8", "INT32"]["status"] == "unsupported"
+    elif device["sm"] == 72:
+        row = compute["tensor", "FP16", "FP32"]
+        assert row["status"] == "ok" and row["instruction"].startswith("mma.")
+        row = compute["tensor", "INT8", "INT32"]
+        assert row["status"] == "ok" and row["instruction"].startswith("wmma.")
+    elif device["sm"] >= 75:
+        row = compute["tensor", "INT8", "INT32"]
+        assert row["status"] == "ok" and row["instruction"].startswith("mma.")
     for acc in ["INT8", "INT16"]:
         assert compute["vector", "INT8", acc]["implementation"] == "emulated"
 for key, row in compute.items():

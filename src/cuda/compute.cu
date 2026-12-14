@@ -13,7 +13,7 @@ const char* sass(std::string_view sm, std::string_view op);
 namespace {
 using namespace ops;
 
-enum Target { base, turing, ampere, int4, fp64mma, fp8mma, blackwell12 };
+enum Target { base, fp16vec, dp4a, volta, volta72, turing, ampere, int4, fp64mma, fp8mma, blackwell12 };
 constexpr int threads = 128;
 
 // Check the actual selected image as well as the GPU. The forward-compatible
@@ -26,24 +26,34 @@ __global__ void image_info(int* info) {
 }
 __host__ __device__ constexpr bool compiled(Target target, int sm, bool sm12a) {
     switch (target) {
-        case base: return sm >= 75;
+        case base: return sm >= 50;
+        case fp16vec: return sm >= 53;
+        case dp4a: return sm == 61 || sm >= 70;
+        case volta: return sm == 70 || sm == 72;
+        case volta72: return sm == 72;
         case turing: return sm == 75;
         case ampere: return sm >= 80;
         case int4: return sm >= 80 && sm < 90;
         case fp64mma: return sm == 80 || sm == 90 || sm == 100 || sm == 103;
-        case fp8mma: return sm == 89 || sm == 120 || sm == 121;
+        case fp8mma: return TB_MMA_FP8 && (sm == 89 || sm == 120 || sm == 121);
         case blackwell12: return sm12a;
     }
     return false;
 }
 const char* requirement(Target t) {
     switch (t) {
-        case base: return "requires SM 75+";
-        case turing: return "requires SM 75 image";
+        case base: return "requires SM 5.0+";
+        case fp16vec: return "requires SM 5.3+";
+        case dp4a: return "requires SM 6.1 or 7.0+";
+        case volta: return "requires SM 7.0 or 7.2 image";
+        case volta72: return "requires SM 7.2 image";
+        case turing: return "requires SM 7.5 image";
         case ampere: return "requires SM 80+";
         case int4: return "INT4 MMA path enabled for SM 80-89";
         case fp64mma: return "FP64 MMA path enabled for SM 80/90/100/103";
-        case fp8mma: return "native FP8 warp MMA path enabled for SM 89/120/121";
+        case fp8mma: return TB_MMA_FP8
+            ? "native FP8 warp MMA path enabled for SM 89/120/121"
+            : "requires CUDA 12.4+ for FP8 MMA PTX";
         case blackwell12: return "requires sm_120a or sm_121a image";
     }
     return "";
@@ -128,11 +138,14 @@ struct Runner {
     std::vector<Interval> host_spans;
     Timer timer;
     Runner(Report& r, const Monitor& telemetry)
-        : report(r), monitor(telemetry), output(32 * 64),
+        : report(r), monitor(telemetry), output(32 * 128),
           spans(r.device.multiprocessors * 8 * sizeof(Interval)),
           host_spans(r.device.multiprocessors * 8) {
         image_info<<<1, 1>>>(output.as<int>());
-        CUDA_CHECK(cudaGetLastError());
+        cudaError_t err = cudaGetLastError();
+        if (err == cudaErrorNoKernelImageForDevice && r.device.sm < 75)
+            throw std::runtime_error("no kernel image for SM < 7.5 (CUDA 13+ dropped Maxwell/Pascal/Volta offline codegen; build with CUDA 12.x)");
+        CUDA_CHECK(err);
         CUDA_CHECK(cudaMemcpy(arch, output.p, sizeof arch, cudaMemcpyDeviceToHost));
     }
 
@@ -162,7 +175,9 @@ struct Runner {
               typename Op::Scalar minus, const char* implementation = "native") {
         using T = typename Op::Scalar;
         const int sm = report.device.sm;
-        const bool available = compiled(target, arch[0], arch[1]) &&
+        const bool has_tensor = !Op::tensor || report.device.tensor_profile != "none";
+        const bool available = has_tensor &&
+                               compiled(target, arch[0], arch[1]) &&
                                compiled(target, sm, sm == 120 || sm == 121);
         if (counting) {
             if (available) ++supported;
@@ -178,7 +193,7 @@ struct Runner {
         row.implementation = implementation;
         if (!available) {
             row.status = "unsupported";
-            row.reason = requirement(target);
+            row.reason = has_tensor ? requirement(target) : "no Tensor Cores on this GPU";
         } else try {
 #ifdef TB_SASS
             if (arch[0] == report.device.sm)
@@ -262,16 +277,21 @@ struct Runner {
 void visit_tests(Runner& r) {
     r.test<Narrow<8>>("INT8", "INT8", 1, ~0u, "emulated");
     r.test<Narrow<16>>("INT8", "INT16", 1, ~0u, "emulated");
-    r.test<I8Dot>("INT8", "INT32", 0x01010101, ~0u);
+    r.test<I8Dot, dp4a>("INT8", "INT32", 0x01010101, ~0u);
     r.test<Narrow<16>>("INT16", "INT16", 1, ~0u, "emulated");
     r.test<I16>("INT16", "INT32", 1, ~0u, "widening");
     r.test<I32>("INT32", "INT32", 1, ~0u);
-    r.test<F16>("FP16", "FP16", 0x3c003c00, 0xbc00bc00);
+    r.test<F16, fp16vec>("FP16", "FP16", 0x3c003c00, 0xbc00bc00);
     r.test<BF16, ampere>("BF16", "BF16", 0x3f803f80, 0xbf80bf80);
     r.test<F32>("FP32", "FP32", 0x3f800000, 0xbf800000);
     r.test<F64>("FP64", "FP64", 1., -1.);
 
-    if (r.report.device.sm == 75) {
+    if (r.report.device.sm == 70 || r.report.device.sm == 72) {
+        r.test<MI4, int4>("INT4", "INT32", 0x11111111, ~0u);
+        r.test<VoltaI8, volta72>("INT8", "INT32", 0x01010101, ~0u);
+        r.test<VoltaF16, volta>("FP16", "FP32", 0x3c003c00, 0xbc00bc00);
+        r.test<VoltaF16Low, volta>("FP16", "FP16", 0x3c003c00, 0xbc00bc00);
+    } else if (r.report.device.sm == 75) {
         r.test<TuringI4, turing>("INT4", "INT32", 0x11111111, ~0u);
         r.test<TuringI8, turing>("INT8", "INT32", 0x01010101, ~0u);
         r.test<TuringF16Low, turing>("FP16", "FP16", 0x3c003c00, 0xbc00bc00);

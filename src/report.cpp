@@ -254,16 +254,20 @@ void hardware(std::ostream& out, const Report& r, Style style) {
     pair("SM Reference", fixed(d.sm_reference_khz / 1000.0, d.sm_reference_khz % 1000 ? 3 : 0) + " MHz",
          "Reference source", "cudaDevAttrClockRate");
     const auto& f = d.issue_rates;
-    pair("Fuse values (RM)", "FMLA16=" + selector(f.fmla16) + "  FMLA32=" + selector(f.fmla32),
-         "Tensor profile", d.tensor_profile);
-    out << std::setw(20) << "" << "DP=" << selector(f.dp) << "  FFMA=" << selector(f.ffma)
-        << "  IMLA0=" << selector(f.imla0) << "  IMLA1=" << selector(f.imla1)
-        << "  IMLA2=" << selector(f.imla2) << "  IMLA3=" << selector(f.imla3)
-        << "  IMLA4=" << selector(f.imla4) << '\n';
-    if (f.fp16 >= 0 || f.fp32 >= 0 || f.dfma >= 0 || f.dmla >= 0 || f.ctrl0 >= 0 || f.ctrl1 >= 0)
-        out << std::setw(20) << "" << "FP16=" << selector(f.fp16) << "  FP32=" << selector(f.fp32)
-            << "  DFMA=" << selector(f.dfma) << "  DMLA=" << selector(f.dmla)
-            << "  CTRL0=" << selector(f.ctrl0) << "  CTRL1=" << selector(f.ctrl1) << '\n';
+    if (d.sm > 0 && d.sm < 75) {
+        pair("Fuse values (RM)", "n/a (SM < 75)", "Tensor profile", d.tensor_profile);
+    } else {
+        pair("Fuse values (RM)", "FMLA16=" + selector(f.fmla16) + "  FMLA32=" + selector(f.fmla32),
+             "Tensor profile", d.tensor_profile);
+        out << std::setw(20) << "" << "DP=" << selector(f.dp) << "  FFMA=" << selector(f.ffma)
+            << "  IMLA0=" << selector(f.imla0) << "  IMLA1=" << selector(f.imla1)
+            << "  IMLA2=" << selector(f.imla2) << "  IMLA3=" << selector(f.imla3)
+            << "  IMLA4=" << selector(f.imla4) << '\n';
+        if (f.fp16 >= 0 || f.fp32 >= 0 || f.dfma >= 0 || f.dmla >= 0 || f.ctrl0 >= 0 || f.ctrl1 >= 0)
+            out << std::setw(20) << "" << "FP16=" << selector(f.fp16) << "  FP32=" << selector(f.fp32)
+                << "  DFMA=" << selector(f.dfma) << "  DMLA=" << selector(f.dmla)
+                << "  CTRL0=" << selector(f.ctrl0) << "  CTRL1=" << selector(f.ctrl1) << '\n';
+    }
     if (f.throttle_mask || f.throttle_credit) {
         out << std::setw(20) << "Throttle (RM)" << std::hex;
         if (f.throttle_mask) out << "MASK=0x" << *f.throttle_mask;

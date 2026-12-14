@@ -10,6 +10,11 @@ using Word = unsigned int;
 #else
 #define TB_MMA_12X 0
 #endif
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+#define TB_MMA_FP8 1
+#else
+#define TB_MMA_FP8 0
+#endif
 
 // Each PTX operand is a distinct register input. Repeating a scalar in all
 // four A slots can cause ptxas to rebuild the fragment before every MMA.
@@ -19,13 +24,14 @@ template<class T> struct Inputs {
 };
 
 constexpr int unroll = 8;
-template<int Registers, int Dot, int Lanes = 1, class T = Word, int Instructions = 1>
+template<int Registers, int Dot, int Lanes = 1, class T = Word, int Instructions = 1,
+         int Chains = (Registers > 1 ? 4 : 8)>
 struct Shape {
     using Scalar = T;
     static constexpr int regs = Registers, dot = Dot, instructions = Instructions;
     static constexpr int operations = 2 * Dot * Lanes * Registers;
     static constexpr bool tensor = Registers > 1;
-    static constexpr int chains = tensor ? 4 : 8;
+    static constexpr int chains = Chains;
 };
 
 // One inline assembly block per kernel. Only a register countdown and a
@@ -99,11 +105,17 @@ TB_NARROW(16, TB_CVT16)
 #define TB_ROUND2(OP, A, B) \
     TB_MMA(OP,"{%0,%1}",A,B,"") TB_MMA(OP,"{%2,%3}",A,B,"") \
     TB_MMA(OP,"{%4,%5}",A,B,"") TB_MMA(OP,"{%6,%7}",A,B,"")
+#define TB_ROUND2_8(OP, A, B) \
+    TB_MMA(OP,"{%0,%1,%2,%3,%4,%5,%6,%7}",A,B,"") \
+    TB_MMA(OP,"{%8,%9,%10,%11,%12,%13,%14,%15}",A,B,"")
 #define TB_AB \
     "r"(in.a[0]), "r"(in.a[1]), "r"(in.a[2]), "r"(in.a[3]), \
     "r"(in.positive[0]), "r"(in.positive[1]), "r"(in.alternate[0]), "r"(in.alternate[1])
-#define TB_MMA4(NAME, K, OP, A, POS, NEG, EXTRA, ...) \
-    struct NAME : Shape<4, K> { \
+#define TB_VOLTA_AB \
+    "r"(in.a[0]), "r"(in.a[1]), \
+    "r"(in.positive[0]), "r"(in.positive[1]), "r"(in.alternate[0]), "r"(in.alternate[1])
+#define TB_MMA4(NAME, K, LANES, OP, A, POS, NEG, EXTRA, ...) \
+    struct NAME : Shape<4, K, LANES> { \
         static constexpr const char* name = #NAME; \
         static constexpr const char* instruction = OP; \
         __device__ static void run(Scalar* c, const Inputs<Scalar>& in) { \
@@ -120,13 +132,23 @@ TB_NARROW(16, TB_CVT16)
                 : TB_OUT8(OUT) : "r"(in.iterations), __VA_ARGS__ : "memory"); \
         } \
     };
+#define TB_MMA2_8(NAME, K, OP) \
+    struct NAME : Shape<8, K, 1, Word, 1, 2> { \
+        static constexpr const char* name = #NAME; \
+        static constexpr const char* instruction = OP; \
+        __device__ static void run(Scalar* c, const Inputs<Scalar>& in) { \
+            asm volatile(TB_LOOP("%16", TB_ROUND2_8(OP, "{%17,%18}", "{%19,%20}"), \
+                                        TB_ROUND2_8(OP, "{%17,%18}", "{%21,%22}")) \
+                : TB_OUT16("+r") : "r"(in.iterations), TB_VOLTA_AB : "memory"); \
+        } \
+    };
 #define TB_M16(K, TYPES) "mma.sync.aligned.m16n8k" #K ".row.col." TYPES
 #define MMA32(NAME, K, TYPES) \
-    TB_MMA4(NAME, K, TB_M16(K,TYPES), "{%17,%18,%19,%20}", "{%21,%22}", "{%23,%24}", "", TB_AB)
+    TB_MMA4(NAME, K, 1, TB_M16(K,TYPES), "{%17,%18,%19,%20}", "{%21,%22}", "{%23,%24}", "", TB_AB)
 #define MMA16(NAME, K, TYPES) \
     TB_MMA2(NAME, K, 2, Word, "+r", TB_M16(K,TYPES), "{%9,%10,%11,%12}", "{%13,%14}", "{%15,%16}", TB_AB)
 #define SCALED(NAME, K, TYPES, SCALE) \
-    TB_MMA4(NAME, K, TB_M16(K,"kind::" TYPES), "{%17,%18,%19,%20}", "{%21,%22}", "{%23,%24}", \
+    TB_MMA4(NAME, K, 1, TB_M16(K,"kind::" TYPES), "{%17,%18,%19,%20}", "{%21,%22}", "{%23,%24}", \
             ", %25, {0,0}, %25, {0,0}", TB_AB, "r"(SCALE))
 
 MMA32(MI4, 64, "s32.s4.s4.s32")
@@ -160,16 +182,23 @@ TB_MMA2(TuringI8, 16, 1, Word, "+r", "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8
         "{%9}", "{%10}", "{%11}", "r"(in.a[0]), "r"(in.positive[0]), "r"(in.alternate[0]))
 TB_MMA2(TuringF16Low, 8, 2, Word, "+r", TB_M16(8,"f16.f16.f16.f16"),
         "{%9,%10}", "{%11}", "{%12}", "r"(in.a[0]), "r"(in.a[1]), "r"(in.positive[0]), "r"(in.alternate[0]))
-TB_MMA4(TuringF16, 8, TB_M16(8,"f32.f16.f16.f32"), "{%17,%18}", "{%19}", "{%20}", "",
+TB_MMA4(TuringF16, 8, 1, TB_M16(8,"f32.f16.f16.f32"), "{%17,%18}", "{%19}", "{%20}", "",
         "r"(in.a[0]), "r"(in.a[1]), "r"(in.positive[0]), "r"(in.alternate[0]))
+TB_MMA2_8(VoltaF16, 4, "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32")
+TB_MMA4(VoltaF16Low, 4, 2, "mma.sync.aligned.m8n8k4.row.col.f16.f16.f16.f16",
+        "{%17,%18}", "{%19,%20}", "{%21,%22}", "", TB_VOLTA_AB)
+TB_MMA2_8(VoltaI8, 16, "wmma.mma.sync.aligned.row.col.m16n16k16.s32.s8.s8.s32")
 
 #undef SCALED
 #undef MMA16
 #undef MMA32
 #undef TB_M16
+#undef TB_MMA2_8
 #undef TB_MMA2
 #undef TB_MMA4
+#undef TB_VOLTA_AB
 #undef TB_AB
+#undef TB_ROUND2_8
 #undef TB_ROUND2
 #undef TB_ROUND4
 #undef TB_MMA

@@ -216,8 +216,8 @@ void Backend::run(Report& r) {
     cudaDeviceProp prop{};
     CUDA_CHECK(cudaGetDeviceProperties(&prop, d.index));
     d.sm = 10 * prop.major + prop.minor;
-    if (d.sm < 75 && r.options.suite != "info")
-        throw std::runtime_error("benchmark kernels require SM 7.5 or later");
+    if (d.sm < 50 && r.options.suite != "info")
+        throw std::runtime_error("benchmark kernels require SM 5.0 or later");
     d.name = prop.name;
     d.uuid = uuid(prop.uuid);
     d.multiprocessors = prop.multiProcessorCount;

@@ -26,6 +26,7 @@ const Chip* chip_for(int sm) {
 
 std::string profile(const Device& d) {
     switch (d.sm) {
+        case 50: case 52: case 53:
         case 60: case 61: case 62: return "none";
         case 70: case 80: case 90: case 100: case 103: case 107: return "datacenter";
         case 72: case 87: case 101: case 110: return "embedded";
@@ -36,7 +37,8 @@ std::string profile(const Device& d) {
         return "professional";
     if (d.sm == 75 && (name.find("GTX") != std::string::npos ||
         name.find("Quadro T") != std::string::npos || name == "NVIDIA T400" ||
-        name == "NVIDIA T500" || name == "NVIDIA T600" || name == "NVIDIA T1000" || name == "NVIDIA T1200"))
+        name == "NVIDIA T500" || name == "NVIDIA T600" || name == "NVIDIA T1000" ||
+        name == "NVIDIA T1200" || name == "NVIDIA T2000"))
         return "none";
     if (name.find("TITAN") != std::string::npos) return "unknown";
     if (name.find("GeForce") != std::string::npos) return "geforce";

@@ -39,13 +39,23 @@ target_compile_options(bench_core PRIVATE -Wall -Wextra -Wpedantic)
 option(TB_CUDA "Build the NVIDIA CUDA backend" ON)
 if(TB_CUDA)
   enable_language(CUDA)
-  find_package(CUDAToolkit 12.8 REQUIRED)
+  find_package(CUDAToolkit 12.0 REQUIRED)
   if(NOT CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA")
     message(FATAL_ERROR "The inline PTX kernels require NVCC")
   endif()
   # Keep architecture-specific MMA code out of the forward-compatible PTX.
   # Explicit -gencode also works with CMake versions predating the 'a' suffix.
-  set(default_archs "75;80;86;89;90;100;120a")
+  # CUDA 13.0+ dropped Maxwell, Pascal, and Volta (< 75) offline codegen.
+  if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 13.0)
+    set(default_archs "50;52;53;60;61;62;70;72;75;80;86;89;90")
+    set(cuda_compat_flags "-Wno-deprecated-gpu-targets")
+  else()
+    set(default_archs "75;80;86;89;90")
+    set(cuda_compat_flags "")
+  endif()
+  if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8)
+    list(APPEND default_archs 100 120a)
+  endif()
   if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.9)
     list(APPEND default_archs 121a)
   endif()
@@ -60,6 +70,10 @@ if(TB_CUDA)
       target_compile_options(${target} PRIVATE
         $<$<COMPILE_LANGUAGE:CUDA>:-gencode=arch=compute_${sm},code=sm_${sm}>)
     endforeach()
+    if(cuda_compat_flags)
+      target_compile_options(${target} PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:${cuda_compat_flags}>)
+    endif()
     target_compile_options(${target} PRIVATE
       $<$<COMPILE_LANGUAGE:CUDA>:-gencode=arch=compute_90,code=compute_90>
       $<$<COMPILE_LANGUAGE:CUDA>:-O3>
